@@ -3,6 +3,7 @@ import Sidebar from './components/Sidebar';
 import TopBar from './components/TopBar';
 import ChatArea from './components/ChatArea';
 import SettingsModal from './components/SettingsModal';
+import FounderPage from './components/FounderPage';
 import { useChat } from './hooks/useChat';
 import { useTheme } from './hooks/useTheme';
 import { useLocalStorage } from './hooks/useLocalStorage';
@@ -18,6 +19,7 @@ export default function App() {
   const [collapsed, setCollapsed] = useLocalStorage('nithai.sidebarCollapsed', false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [activePage, setActivePage] = useState('chat');
   const [searchTick, setSearchTick] = useState(0);
 
   const isMobile = useMediaQuery('(max-width: 767px)');
@@ -34,12 +36,14 @@ export default function App() {
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
 
   const handleNew = useCallback(() => {
+    setActivePage('chat');
     newChat();
     setDrawerOpen(false);
   }, [newChat]);
 
   const handleSelect = useCallback(
     (id) => {
+      setActivePage('chat');
       selectChat(id);
       setDrawerOpen(false);
     },
@@ -78,6 +82,11 @@ export default function App() {
     document.title = activeConversation ? `${activeConversation.title} · Nith AI` : 'Nith AI';
   }, [activeConversation]);
 
+  const openFounder = useCallback(() => {
+    setActivePage('founder');
+    setDrawerOpen(false);
+  }, []);
+
   const openSettings = useCallback(() => {
     setDrawerOpen(false);
     setSettingsOpen(true);
@@ -95,6 +104,8 @@ export default function App() {
         mobile={isMobile}
         open={drawerOpen}
         searchTick={searchTick}
+        activePage={activePage}
+        onOpenFounder={openFounder}
         onSelect={handleSelect}
         onNew={handleNew}
         onRename={chat.renameChat}
@@ -116,23 +127,26 @@ export default function App() {
           getShareText={() => (activeConversation ? conversationToMarkdown(activeConversation, userName) : '')}
           onOpenSettings={openSettings}
         />
-        <ChatArea
-          conversation={activeConversation}
-          isStreaming={chat.isStreaming}
-          onSend={chat.send}
-          onStop={chat.stop}
-          onRegenerate={chat.regenerate}
-        />
+        {activePage === 'founder' ? (
+          <FounderPage onBack={() => setActivePage('chat')} />
+        ) : (
+          <ChatArea
+            conversation={activeConversation}
+            isStreaming={chat.isStreaming}
+            onSend={chat.send}
+            onStop={chat.stop}
+            onRegenerate={chat.regenerate}
+          />
+        )}
       </div>
 
       {settingsOpen && (
         <SettingsModal
           theme={theme}
           onTheme={setTheme}
-          userName={userName}
-          onUserName={setUserName}
           conversationCount={chat.conversations.length}
           onClearAll={chat.clearAll}
+          onAboutFounder={() => { setSettingsOpen(false); setActivePage('founder'); }}
           onClose={() => setSettingsOpen(false)}
         />
       )}

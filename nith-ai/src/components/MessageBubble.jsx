@@ -101,7 +101,7 @@ function AssistantMessage({ message, isLast, isStreaming, onRegenerate }) {
   return (
     <div className="group flex animate-fade-in-up gap-3 md:gap-4">
       <div className="mt-0.5 flex w-7 shrink-0 justify-center">
-        <Logo size={36} pulse={isStreaming && !answer} />
+        <Logo size={28} pulse={isStreaming && !answer} />
       </div>
       <div className="min-w-0 flex-1">
         {(thinking || thinkingOpen) && (

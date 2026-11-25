@@ -7,6 +7,7 @@ import {
   Settings,
   SquarePen,
   Sun,
+  UserRound,
   X,
 } from 'lucide-react';
 import Logo from './Logo';
@@ -48,6 +49,8 @@ export default function Sidebar({
   mobile,
   open,
   searchTick,
+  activePage,
+  onOpenFounder,
   onSelect,
   onNew,
   onRename,
@@ -121,7 +124,7 @@ export default function Sidebar({
               aria-label="Open sidebar"
               className="group flex h-10 w-10 items-center justify-center rounded-lg hover:bg-fg/10"
             >
-              <Logo size={34} className="group-hover:hidden" />
+              <Logo size={26} className="group-hover:hidden" />
               <PanelLeftOpen size={20} className="hidden group-hover:block" />
             </button>
           ) : (
@@ -132,7 +135,7 @@ export default function Sidebar({
                 aria-label="Nith AI — new chat"
                 className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-fg/10"
               >
-                <Logo size={34} />
+                <Logo size={26} />
                 <span className="text-base font-semibold tracking-tight">Nith AI</span>
               </button>
               <button
@@ -150,6 +153,18 @@ export default function Sidebar({
 
         {/* Primary actions */}
         <nav className={`flex flex-col gap-0.5 px-2 ${compact ? 'items-center' : ''}`}>
+          <button
+            type="button"
+            onClick={onOpenFounder}
+            aria-label="About us"
+            title={compact ? 'About us' : undefined}
+            className={`group flex h-10 items-center rounded-lg text-sm hover:bg-fg/10 ${
+              compact ? 'w-10 justify-center' : 'w-full gap-3 px-3'
+            } ${activePage === 'founder' ? 'bg-fg/10' : ''}`}
+          >
+            <UserRound size={18} className="shrink-0" />
+            {!compact && <span className="flex-1 truncate text-left">About us</span>}
+          </button>
           <NavButton
             icon={SquarePen}
             label="New chat"

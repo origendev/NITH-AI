@@ -32,7 +32,7 @@ const SUGGESTIONS = [
 export default function WelcomeScreen({ onPick, disabled }) {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-2xl flex-col items-center justify-center px-4 py-10 text-center">
-      <Logo size={96} className="mb-6" />
+      <Logo size={72} className="mb-6" />
       <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">What can I help you with today?</h1>
       <p className="mt-2 text-base text-muted">Your ideas, questions and curiosity start here.</p>
 

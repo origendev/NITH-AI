@@ -17,8 +17,9 @@ Check: http://localhost:8000/api/health  ->  "key_configured": true
     npm run dev
 Open http://localhost:5173
 
-## Your logo
-Replace public/nith-ai-logo.png with your real logo (the current one is a placeholder).
+## Logo
+The transparent logo mark is in `public/nith-ai-logo.png`; it is theme-adjusted across the app.
+`public/nith-ai-logo-dark.png` is used for light-theme browser and home-screen icons.
 
 ## Deploy
 Frontend: `npm run build` -> upload dist/ (Netlify / Vercel / Cloudflare Pages).

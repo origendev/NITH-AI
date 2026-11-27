@@ -287,7 +287,7 @@ Format programming code in proper code blocks.
 
 Always maintain a consistent identity as Nith AI.
 """
-)
+
 
 ALLOWED_ORIGINS = [
     origin.strip()

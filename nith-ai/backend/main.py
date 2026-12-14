@@ -9,7 +9,7 @@ Features:
 4. Reserve model failover
 5. Streaming responses
 6. Model health monitoring
-"""
+""" 
 
 import os
 import httpx
@@ -166,7 +166,7 @@ def add_web_context(messages: list[dict], query: str, results: list[dict]) -> No
 
     context_message = {
         "role": "system",
-        "content": "\\n".join(lines),
+        "content": "\n".join(lines),
     }
 
     # Keep the original system prompt first, followed by the live context.
@@ -716,26 +716,27 @@ async def chat(req: ChatRequest):
         await candidate.aclose()
 
         # Retry another model for temporary or model-specific failures.
-if transient_status(status_code) or status_code in (400, 404, 422):
+        if transient_status(status_code) or status_code in (400, 404, 422):
 
-    cooldown = 45 if status_code == 429 else 30
+            cooldown = 45 if status_code == 429 else 30
 
-    model_health.mark_unhealthy(
-        model.id,
-        cooldown
-    )
+            model_health.mark_unhealthy(
+                model.id,
+                cooldown
+            )
 
-    continue
+            continue
 
-# Authentication and permission errors should stop failover.
-if status_code in (401, 403):
-    break
+        # Authentication and permission errors should stop failover.
+        if status_code in (401, 403):
+            break
 
-# Continue to the next configured model for other model-specific errors.
-continue
-# ==================================================
-# ALL MODELS FAILED
-# ==================================================
+        # Continue to the next configured model for other model-specific errors.
+        continue
+
+    # ==================================================
+    # ALL MODELS FAILED
+    # ==================================================
     if upstream is None:
         return JSONResponse(
             status_code=last_status,

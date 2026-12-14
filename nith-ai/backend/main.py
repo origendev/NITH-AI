@@ -1,6 +1,6 @@
 """
 NITH AI - Multi-Model AI Backend
-FastAPI + NVIDIA NIM
+FastAPI + NVIDIA NIM + SearXNG live web search
 
 Features:
 1. Four intelligence tiers
@@ -9,12 +9,20 @@ Features:
 4. Reserve model failover
 5. Streaming responses
 6. Model health monitoring
+7. Intelligent live web search (see web_search.py): context-aware search decisions,
+   follow-up handling, ranked sources, verified clickable citations, honest failure notices
 """
 
+import asyncio
+import json
+import logging
 import os
+import re
 import httpx
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from functools import partial
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +30,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from typing import List, Literal
 
+import web_search as ws
 from model_engine import (
+    LEVELS,
     classify_task,
     configured_models,
     configured_reserve_models,
@@ -37,6 +47,9 @@ from model_engine import (
 
 load_dotenv()
 
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
+log = logging.getLogger("nithai")
+
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 
 NVIDIA_BASE_URL = os.getenv(
@@ -47,131 +60,47 @@ NVIDIA_BASE_URL = os.getenv(
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "4096"))
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.6"))
 
-# ==================================================
-# OPTIONAL LIVE WEB SEARCH (SEARXNG)
-# ==================================================
-
-SEARXNG_URL = os.getenv("SEARXNG_URL", "").strip().rstrip("/")
-WEB_SEARCH_ENABLED = os.getenv("WEB_SEARCH_ENABLED", "false").lower() in {
-    "1", "true", "yes", "on"
-}
-WEB_SEARCH_MAX_RESULTS = max(
-    1, min(int(os.getenv("WEB_SEARCH_MAX_RESULTS", "6")), 10)
-)
-WEB_SEARCH_TIMEOUT = max(2.0, float(os.getenv("WEB_SEARCH_TIMEOUT", "8")))
-
-WEB_SEARCH_TRIGGERS = (
-    "current", "currently", "latest", "today", "tonight", "this week",
-    "this month", "this year", "recent", "right now", "as of", "updated",
-    "breaking", "news", "who is the", "who's the", "chief minister",
-    "prime minister", "president of", "minister of", "price today",
-    "stock price", "exchange rate", "release date", "new version",
-    "2026", "2025", "2024"
-)
+# Small models can summarise search results poorly, so grounded answers use at least this tier.
+SEARCH_MIN_TIER = os.getenv("WEB_SEARCH_MIN_TIER", "medium").strip().lower()
+if SEARCH_MIN_TIER not in LEVELS:
+    SEARCH_MIN_TIER = "medium"
 
 
-def should_search_web(query: str) -> bool:
-    """Identify questions that are likely to need current information."""
-    normalized = " ".join(query.lower().split())
-    return bool(normalized) and any(
-        trigger in normalized for trigger in WEB_SEARCH_TRIGGERS
-    )
+async def light_completion(
+    client: httpx.AsyncClient, messages: list, max_tokens: int, timeout: float
+) -> str | None:
+    """Short, non-streaming completion on the light tier (used only by the search planner).
 
-
-async def search_web(client: httpx.AsyncClient, query: str) -> list[dict]:
-    """Retrieve organic results and infoboxes from SearXNG."""
-    if not (WEB_SEARCH_ENABLED and SEARXNG_URL):
-        return []
-
-    try:
-        response = await client.get(
-            f"{SEARXNG_URL}/search",
-            params={"q": query, "format": "json", "safesearch": 1},
-            headers={"Accept": "application/json"},
-            timeout=httpx.Timeout(
-                WEB_SEARCH_TIMEOUT,
-                connect=min(5.0, WEB_SEARCH_TIMEOUT)
-            ),
-        )
-        response.raise_for_status()
-        data = response.json()
-    except (httpx.HTTPError, ValueError, TypeError):
-        return []
-
-    collected: list[dict] = []
-    seen_urls: set[str] = set()
-
-    for item in data.get("results", []) or []:
-        if not isinstance(item, dict):
-            continue
-        url = str(item.get("url") or "").strip()
-        if not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
-        collected.append({
-            "title": str(item.get("title") or "Search result"),
-            "url": url,
-            "content": str(item.get("content") or item.get("snippet") or ""),
-            "engine": str(item.get("engine") or ""),
-        })
-        if len(collected) >= WEB_SEARCH_MAX_RESULTS:
-            break
-
-    # SearXNG may return a useful infobox even when organic results are empty.
-    if len(collected) < WEB_SEARCH_MAX_RESULTS:
-        for item in data.get("infoboxes", []) or []:
-            if not isinstance(item, dict):
-                continue
-            urls = item.get("urls") or []
-            if not isinstance(urls, list):
-                urls = []
-            for source in urls:
-                if not isinstance(source, dict):
-                    continue
-                url = str(source.get("url") or "").strip()
-                if not url or url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                collected.append({
-                    "title": str(source.get("title") or item.get("infobox") or "Reference"),
-                    "url": url,
-                    "content": str(item.get("content") or ""),
-                    "engine": str(source.get("engine") or "infobox"),
-                })
-                if len(collected) >= WEB_SEARCH_MAX_RESULTS:
-                    break
-            if len(collected) >= WEB_SEARCH_MAX_RESULTS:
-                break
-
-    return collected
-
-
-def add_web_context(messages: list[dict], query: str, results: list[dict]) -> None:
-    """Add grounded search results and source URLs to the model conversation."""
-    if not results:
-        return
-
-    lines = [
-        "LIVE WEB SEARCH RESULTS",
-        f"User question: {query}",
-        "Use these results as current reference material. Do not invent facts.",
-        "If sources disagree or are insufficient, say so. Cite relevant URLs inline.",
-    ]
-    for index, result in enumerate(results, start=1):
-        lines.extend([
-            f"{index}. {result['title']}",
-            f"URL: {result['url']}",
-            f"Details: {result['content'] or 'No description supplied.'}",
-        ])
-
-    context_message = {
-        "role": "system",
-        "content": "\n".join(lines),
+    Tries up to two light models; never raises, never changes model health state.
+    """
+    headers = {
+        "Authorization": f"Bearer {NVIDIA_API_KEY}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
     }
+    for model in model_chain("light")[:2]:
+        try:
+            response = await client.post(
+                f"{NVIDIA_BASE_URL}/chat/completions",
+                json={
+                    "model": model.id,
+                    "messages": messages,
+                    "stream": False,
+                    "max_tokens": max_tokens,
+                    "temperature": 0,
+                },
+                headers=headers,
+                timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+            )
+            if response.status_code != 200:
+                continue
+            content = response.json()["choices"][0]["message"]["content"]
+            if content:
+                return str(content)
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+            continue
+    return None
 
-    # Keep the original system prompt first, followed by the live context.
-    insert_at = 1 if messages and messages[0].get("role") == "system" else 0
-    messages.insert(insert_at, context_message)
 
 SYSTEM_PROMPT = """
 You are Nith AI, an intelligent AI assistant independently created
@@ -426,7 +355,7 @@ ALLOWED_ORIGINS = [
 
 
 # ==================================================
-# HTTP CLIENT LIFECYCLE
+# HTTP CLIENT + SEARCH SERVICE LIFECYCLE
 # ==================================================
 
 @asynccontextmanager
@@ -440,9 +369,16 @@ async def lifespan(app: FastAPI):
             pool=15.0
         )
     )
+    app.state.search = ws.SearchService()
+
+    # Keeps a free-tier SearXNG instance from falling asleep while this backend runs.
+    keepalive = asyncio.create_task(
+        app.state.search.keepalive(app.state.http_client)
+    )
 
     yield
 
+    keepalive.cancel()
     await app.state.http_client.aclose()
 
 
@@ -453,7 +389,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Nith AI",
     description="Intelligent Multi-Model AI Assistant",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan
 )
 
@@ -463,6 +399,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=[
+        "X-NithAI-Tier",
+        "X-NithAI-Model",
+        "X-NithAI-Search",
+        "X-NithAI-Search-Results",
+    ],
 )
 
 
@@ -491,7 +433,7 @@ async def root():
     return {
         "name": "Nith AI",
         "status": "running",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "message": "Nith AI backend is operational."
     }
 
@@ -509,8 +451,9 @@ async def health_check():
     return {
         "status": "ok",
         "key_configured": bool(NVIDIA_API_KEY),
-        "web_search_enabled": bool(WEB_SEARCH_ENABLED and SEARXNG_URL),
-        "web_search_provider": "searxng" if WEB_SEARCH_ENABLED and SEARXNG_URL else None,
+        "web_search_enabled": ws.WEB_SEARCH_ENABLED,
+        "web_search_provider": "searxng" if ws.WEB_SEARCH_ENABLED else None,
+        "web_search_url_configured": bool(ws.SEARXNG_URL),
 
         "tiers": {
             level: len(models)
@@ -523,6 +466,33 @@ async def health_check():
             sum(len(models) for models in tiers.values())
             + len(reserve)
         )
+    }
+
+
+# ==================================================
+# SEARCH STATUS (real end-to-end probe of SearXNG)
+# ==================================================
+
+@app.get("/api/search/status")
+async def search_status():
+    """Open this URL in a browser to see whether live search really works."""
+
+    if not ws.WEB_SEARCH_ENABLED:
+        return {
+            "ok": False,
+            "status": "disabled",
+            "detail": "Set SEARXNG_URL (and do not set WEB_SEARCH_ENABLED=false).",
+        }
+
+    outcome = await app.state.search.status_check(app.state.http_client)
+
+    return {
+        "ok": outcome.ok,
+        "status": outcome.status,
+        "results": len(outcome.results),
+        "latency_ms": outcome.latency_ms,
+        "detail": outcome.reason,
+        "searxng_url": ws.SEARXNG_URL,
     }
 
 
@@ -574,49 +544,82 @@ async def chat(req: ChatRequest):
             detail="NVIDIA_API_KEY is not configured."
         )
 
+    now = datetime.now(timezone.utc)
+    client = app.state.http_client
+    search: ws.SearchService = app.state.search
+
     # --------------------------------------------------
     # PREPARE MESSAGES
+    # Full history is kept. Footers (Sources / Not verified) that this backend
+    # appended to earlier replies are removed so they are not fed back to the model.
+    # Any incoming system messages are merged into ONE system message
+    # (several system messages make some models return HTTP 400).
     # --------------------------------------------------
 
-    messages = [
-        message.model_dump()
-        for message in req.messages
-    ]
+    system_parts: list[str] = []
+    conversation: list[dict] = []
 
-    if not any(message["role"] == "system" for message in messages):
+    for message in req.messages:
+        item = message.model_dump()
+        if item["role"] == "system":
+            system_parts.append(item["content"])
+            continue
+        item["content"] = ws.clean_history_message(item["role"], item["content"])
+        conversation.append(item)
 
-        messages.insert(
-            0,
-            {
-                "role": "system",
-                "content": SYSTEM_PROMPT
-            }
+    if not conversation:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one user or assistant message is required."
         )
 
+    base_prompt = "\n\n".join(
+        part for part in system_parts if part.strip()
+    ) or SYSTEM_PROMPT
+
     # --------------------------------------------------
-    # OPTIONAL LIVE WEB SEARCH
+    # LIVE WEB SEARCH (decide -> search -> rank)
+    # Search problems must never break chat, so every step is guarded.
     # --------------------------------------------------
 
-    latest_user_message = next(
-        (
-            message["content"]
-            for message in reversed(messages)
-            if message.get("role") == "user"
-        ),
-        "",
+    try:
+        plan = await ws.plan_search(
+            conversation,
+            llm=partial(light_completion, client),
+            now=now,
+        )
+    except Exception:
+        log.exception("search planning failed")
+        plan = ws.SearchPlan(False, reason="planner error", method="none")
+
+    try:
+        outcome = await search.run(client, plan, now)
+    except Exception:
+        log.exception("search failed unexpectedly")
+        outcome = ws.SearchOutcome(
+            "unavailable", plan.query, reason="unexpected search error"
+        )
+
+    log.info(
+        "search plan: search=%s method=%s query=%r status=%s (%s)",
+        plan.should_search, plan.method, plan.query, outcome.status, plan.reason,
     )
 
-    client = app.state.http_client
-
-    if should_search_web(latest_user_message):
-        search_results = await search_web(client=client, query=latest_user_message)
-        add_web_context(messages, latest_user_message, search_results)
+    messages = [
+        {
+            "role": "system",
+            "content": ws.build_system_prompt(base_prompt, now, plan, outcome),
+        }
+    ] + conversation
 
     # --------------------------------------------------
     # TASK CLASSIFICATION
     # --------------------------------------------------
 
     tier = classify_task(messages)
+
+    if outcome.ok and LEVELS.index(tier) < LEVELS.index(SEARCH_MIN_TIER):
+        tier = SEARCH_MIN_TIER
 
     # --------------------------------------------------
     # MODEL SELECTION
@@ -649,6 +652,8 @@ async def chat(req: ChatRequest):
 
     # ==================================================
     # AUTOMATIC MODEL FAILOVER
+    # Every candidate model receives the same `messages`, i.e. the full conversation
+    # plus the search results / search-status notice.
     # ==================================================
 
     for model in chain:
@@ -743,14 +748,78 @@ async def chat(req: ChatRequest):
 
     # ==================================================
     # STREAMING RESPONSE
+    # Chunks are relayed unchanged. The only addition is one extra SSE event placed
+    # just before `data: [DONE]` (or at the end) containing the verified Sources list
+    # or the "Not verified" warning - built by the backend, not by the model.
     # ==================================================
 
+    def footer_event(answer: str) -> bytes:
+        footer = ws.build_footer(plan, outcome, answer)
+        if not footer:
+            return b""
+        chunk = {
+            "id": "nithai-footer",
+            "object": "chat.completion.chunk",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": footer},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        return b"data: " + json.dumps(chunk, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
     async def relay():
+
+        buffer = b""
+        answer_parts: list[str] = []
+        footer_sent = False
+
+        def inspect(line: bytes) -> bool:
+            """Collect answer text from a data line. Returns True for [DONE]."""
+            if not line.startswith(b"data:"):
+                return False
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                return True
+            try:
+                data = json.loads(payload)
+                delta = (data.get("choices") or [{}])[0].get("delta") or {}
+                text = delta.get("content")
+                if isinstance(text, str):
+                    answer_parts.append(text)
+            except (ValueError, AttributeError, IndexError, TypeError):
+                pass
+            return False
 
         try:
 
             async for chunk in upstream.aiter_raw():
-                yield chunk
+
+                buffer += chunk
+
+                while b"\n" in buffer:
+                    raw_line, buffer = buffer.split(b"\n", 1)
+                    line = raw_line.rstrip(b"\r")
+
+                    if inspect(line) and not footer_sent:
+                        footer_sent = True
+                        yield footer_event("".join(answer_parts))
+
+                    yield raw_line + b"\n"
+
+            if buffer:
+                if inspect(buffer.rstrip(b"\r")) and not footer_sent:
+                    footer_sent = True
+                    yield footer_event("".join(answer_parts))
+                yield buffer
+
+            if not footer_sent:
+                footer_sent = True
+                event = footer_event("".join(answer_parts))
+                if event:
+                    yield event
 
         except httpx.HTTPError:
 
@@ -769,6 +838,8 @@ async def chat(req: ChatRequest):
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
             "X-NithAI-Tier": tier,
-            "X-NithAI-Model": selected_model
+            "X-NithAI-Model": selected_model,
+            "X-NithAI-Search": outcome.status,
+            "X-NithAI-Search-Results": str(len(outcome.results)),
         }
     )

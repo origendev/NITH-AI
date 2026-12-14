@@ -9,7 +9,7 @@ Features:
 4. Reserve model failover
 5. Streaming responses
 6. Model health monitoring
-""" 
+"""
 
 import os
 import httpx
@@ -63,9 +63,11 @@ WEB_SEARCH_TIMEOUT = max(2.0, float(os.getenv("WEB_SEARCH_TIMEOUT", "8")))
 WEB_SEARCH_TRIGGERS = (
     "current", "currently", "latest", "today", "tonight", "this week",
     "this month", "this year", "recent", "right now", "as of", "updated",
-    "breaking", "news", "who is the", "who's the", "chief minister",
-    "prime minister", "president of", "minister of", "price today",
-    "stock price", "exchange rate", "release date", "new version",
+    "breaking", "news", "who is the", "who's the", "who is",
+    "chief minister", "cm of", "cm in", "cm for", "current cm",
+    "prime minister", "pm of", "president of", "minister of",
+    "governor of", "mayor of", "price today", "stock price",
+    "exchange rate", "release date", "new version", "election result",
     "2026", "2025", "2024"
 )
 

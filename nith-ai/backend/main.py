@@ -733,12 +733,10 @@ if status_code in (401, 403):
 
 # Continue to the next configured model for other model-specific errors.
 continue
-
-    # ==================================================
-    # ALL MODELS FAILED
-    # ==================================================
-
-        if upstream is None:
+# ==================================================
+# ALL MODELS FAILED
+# ==================================================
+    if upstream is None:
         return JSONResponse(
             status_code=last_status,
             content={

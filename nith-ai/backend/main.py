@@ -739,15 +739,14 @@ continue
     # ==================================================
 
     if upstream is None:
-
-        return JSONResponse(
-            status_code=last_status,
-            content={
-                "detail": last_detail,
-                "tier": tier,
-                "message": "Nith AI could not obtain a response from NVIDIA."
-            }
-        )
+     return JSONResponse(
+         status_code=last_status,
+         content={
+             "detail": last_detail,
+             "tier": tier,
+             "message": "Nith AI could not obtain a response from NVIDIA."
+         }
+     )
 
     # ==================================================
     # STREAMING RESPONSE

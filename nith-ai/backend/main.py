@@ -63,11 +63,9 @@ WEB_SEARCH_TIMEOUT = max(2.0, float(os.getenv("WEB_SEARCH_TIMEOUT", "8")))
 WEB_SEARCH_TRIGGERS = (
     "current", "currently", "latest", "today", "tonight", "this week",
     "this month", "this year", "recent", "right now", "as of", "updated",
-    "breaking", "news", "who is the", "who's the", "who is",
-    "chief minister", "cm of", "cm in", "cm for", "current cm",
-    "prime minister", "pm of", "president of", "minister of",
-    "governor of", "mayor of", "price today", "stock price",
-    "exchange rate", "release date", "new version", "election result",
+    "breaking", "news", "who is the", "who's the", "chief minister",
+    "prime minister", "president of", "minister of", "price today",
+    "stock price", "exchange rate", "release date", "new version",
     "2026", "2025", "2024"
 )
 
@@ -608,8 +606,10 @@ async def chat(req: ChatRequest):
         "",
     )
 
+    client = app.state.http_client
+
     if should_search_web(latest_user_message):
-        search_results = await search_web(client=app.state.http_client, query=latest_user_message)
+        search_results = await search_web(client=client, query=latest_user_message)
         add_web_context(messages, latest_user_message, search_results)
 
     # --------------------------------------------------
@@ -640,8 +640,6 @@ async def chat(req: ChatRequest):
         "Accept": "text/event-stream",
         "Content-Type": "application/json"
     }
-
-    client = app.state.http_client
 
     upstream = None
     selected_model = None
@@ -719,14 +717,8 @@ async def chat(req: ChatRequest):
 
         # Retry another model for temporary or model-specific failures.
         if transient_status(status_code) or status_code in (400, 404, 422):
-
             cooldown = 45 if status_code == 429 else 30
-
-            model_health.mark_unhealthy(
-                model.id,
-                cooldown
-            )
-
+            model_health.mark_unhealthy(model.id, cooldown)
             continue
 
         # Authentication and permission errors should stop failover.

@@ -715,21 +715,24 @@ async def chat(req: ChatRequest):
 
         await candidate.aclose()
 
-        if transient_status(status_code):
+        # Retry another model for temporary or model-specific failures.
+if transient_status(status_code) or status_code in (400, 404, 422):
 
-            cooldown = 45 if status_code == 429 else 20
+    cooldown = 45 if status_code == 429 else 30
 
-            model_health.mark_unhealthy(
-                model.id,
-                cooldown
-            )
+    model_health.mark_unhealthy(
+        model.id,
+        cooldown
+    )
 
-            continue
+    continue
 
-        # Authentication errors and invalid requests
-        # generally cannot be fixed by changing models.
+# Authentication and permission errors should stop failover.
+if status_code in (401, 403):
+    break
 
-        break
+# Continue to the next configured model for other model-specific errors.
+continue
 
     # ==================================================
     # ALL MODELS FAILED

@@ -734,19 +734,19 @@ if status_code in (401, 403):
 # Continue to the next configured model for other model-specific errors.
 continue
 
-    # ==================================================
+        # ==================================================
     # ALL MODELS FAILED
     # ==================================================
 
     if upstream is None:
-     return JSONResponse(
-         status_code=last_status,
-         content={
-             "detail": last_detail,
-             "tier": tier,
-             "message": "Nith AI could not obtain a response from NVIDIA."
-         }
-     )
+        return JSONResponse(
+            status_code=last_status,
+            content={
+                "detail": last_detail,
+                "tier": tier,
+                "message": "Nith AI could not obtain a response from NVIDIA."
+            }
+        )
 
     # ==================================================
     # STREAMING RESPONSE

@@ -358,6 +358,9 @@ ALLOWED_ORIGINS = [
 # HTTP CLIENT + SEARCH SERVICE LIFECYCLE
 # ==================================================
 
+FIRST_BYTE_TIMEOUT = float(os.getenv("FIRST_BYTE_TIMEOUT", "25"))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
@@ -675,10 +678,22 @@ async def chat(req: ChatRequest):
                 headers=headers
             )
 
-            candidate = await client.send(
-                request,
-                stream=True
+            # A model that does not answer quickly is skipped so the next one can try.
+            # The last model in the chain gets a longer wait because nothing is left after it.
+            is_last = model is chain[-1]
+            candidate = await asyncio.wait_for(
+                client.send(request, stream=True),
+                timeout=(90.0 if is_last else FIRST_BYTE_TIMEOUT)
             )
+
+        except asyncio.TimeoutError:
+
+            model_health.mark_unhealthy(model.id, 60)
+
+            last_status = 504
+            last_detail = f"{model.id} did not respond in time."
+
+            continue
 
         except httpx.HTTPError as exc:
 

@@ -427,7 +427,7 @@ class ChatRequest(BaseModel):
 # ROOT ENDPOINT
 # ==================================================
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root():
 
     return {
@@ -442,7 +442,7 @@ async def root():
 # HEALTH CHECK
 # ==================================================
 
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 async def health_check():
 
     tiers = configured_models()

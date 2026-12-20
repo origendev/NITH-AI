@@ -1,5 +1,14 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
-import { Mic, MicOff, Volume2, VolumeX, Square, Radio, Sparkles } from "lucide-react";
+import {
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
+  Square,
+  Radio,
+  Sparkles,
+  RefreshCw,
+} from "lucide-react";
 
 const BACKEND_URL = (
   import.meta.env.VITE_BACKEND_URL ||
@@ -12,27 +21,62 @@ Speak like Tony Stark (Robert Downey Jr.): confident, concise, slightly playful,
 Keep replies crisp and conversational (1 to 3 short sentences unless asked for detail) because your output is read aloud.
 Never use markdown symbols like *, #, or bullet lists in spoken replies.`;
 
-const SILENCE_DELAY_MS = 3000; // Wait 3 full seconds of silence before thinking
+const SILENCE_DELAY_MS = 3000;
+
+function scoreVoice(voice) {
+  const name = (voice.name || "").toLowerCase();
+  const lang = (voice.lang || "").toLowerCase();
+  let score = 0;
+
+  if (lang.startsWith("en-us") || lang.startsWith("en-gb")) score += 20;
+  else if (lang.startsWith("en")) score += 10;
+
+  if (name.includes("natural") || name.includes("neural")) score += 60;
+  if (name.includes("online")) score += 35;
+  if (name.includes("google")) score += 30;
+  if (name.includes("premium") || name.includes("enhanced")) score += 25;
+
+  // Prefer male/baritone voices that fit STARK
+  if (
+    /ryan|guy|christopher|eric|andrew|brian|daniel|arthur|oliver|google uk english male|davis|tony/i.test(
+      name
+    )
+  ) {
+    score += 25;
+  }
+
+  // Penalize obvious robotic legacy voices
+  if (/espeak|festival|microsoft david|microsoft zira|zarvox|trinoids/i.test(name)) {
+    score -= 40;
+  }
+
+  return score;
+}
 
 export default function StarkAssistant() {
-  const [status, setStatus] = useState("idle"); // idle | wake | listening | thinking | speaking | error
+  const [status, setStatus] = useState("idle"); // idle | listening | thinking | speaking | error
   const [transcript, setTranscript] = useState("");
   const [reply, setReply] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [muted, setMuted] = useState(false);
-  const [alwaysListen, setAlwaysListen] = useState(false);
+  const [autoListenAfterReply, setAutoListenAfterReply] = useState(true);
+  const [voices, setVoices] = useState([]);
+  const [selectedVoiceURI, setSelectedVoiceURI] = useState("");
 
   const recognitionRef = useRef(null);
   const silenceTimerRef = useRef(null);
+  const resumeTimerRef = useRef(null);
   const finalTranscriptRef = useRef("");
   const historyRef = useRef([]);
   const abortControllerRef = useRef(null);
+  const speechSessionRef = useRef(0);
+  const streamDoneRef = useRef(false);
 
   const statusRef = useRef("idle");
   const mutedRef = useRef(false);
-  const alwaysListenRef = useRef(false);
+  const autoListenRef = useRef(true);
+  const selectedVoiceURIRef = useRef("");
   const isListeningRef = useRef(false);
-  const isSpeakingRef = useRef(false);
 
   useEffect(() => {
     statusRef.current = status;
@@ -46,115 +90,226 @@ export default function StarkAssistant() {
   }, [muted]);
 
   useEffect(() => {
-    alwaysListenRef.current = alwaysListen;
-  }, [alwaysListen]);
+    autoListenRef.current = autoListenAfterReply;
+  }, [autoListenAfterReply]);
 
-  const clearSilenceTimer = useCallback(() => {
+  useEffect(() => {
+    selectedVoiceURIRef.current = selectedVoiceURI;
+  }, [selectedVoiceURI]);
+
+  const loadVoices = useCallback(() => {
+    if (!("speechSynthesis" in window)) return;
+    const list = window.speechSynthesis.getVoices() || [];
+    if (!list.length) return;
+
+    const sorted = [...list].sort((a, b) => scoreVoice(b) - scoreVoice(a));
+    setVoices(sorted);
+
+    setSelectedVoiceURI((prev) => {
+      if (prev && sorted.some((v) => v.voiceURI === prev)) return prev;
+      return sorted[0]?.voiceURI || "";
+    });
+  }, []);
+
+  useEffect(() => {
+    loadVoices();
+    if (!("speechSynthesis" in window)) return;
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+    return () => {
+      window.speechSynthesis.onvoiceschanged = null;
+    };
+  }, [loadVoices]);
+
+  const clearTimers = useCallback(() => {
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
     }
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
   }, []);
 
   const stopSpeech = useCallback(() => {
+    speechSessionRef.current += 1;
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
-    isSpeakingRef.current = false;
   }, []);
-
-  const getPreferredVoice = useCallback(() => {
-    if (!("speechSynthesis" in window)) return null;
-    const voices = window.speechSynthesis.getVoices();
-    return (
-      voices.find(
-        (v) =>
-          v.lang.startsWith("en") &&
-          /google uk english male|daniel|microsoft mark|microsoft guy|google us english/i.test(
-            v.name
-          )
-      ) ||
-      voices.find((v) => v.lang.startsWith("en")) ||
-      null
-    );
-  }, []);
-
-  const speakChunk = useCallback(
-    (text, isFinalChunk = false) => {
-      const clean = text
-        .replace(/[*#_`~]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!clean || mutedRef.current || !("speechSynthesis" in window)) {
-        if (isFinalChunk && !window.speechSynthesis.speaking) {
-          isSpeakingRef.current = false;
-          setStatus(alwaysListenRef.current ? "wake" : "idle");
-        }
-        return;
-      }
-
-      const utterance = new SpeechSynthesisUtterance(clean);
-      utterance.rate = 1.15; // Crisp, snappy pace
-      utterance.pitch = 0.95;
-
-      const voice = getPreferredVoice();
-      if (voice) utterance.voice = voice;
-
-      utterance.onstart = () => {
-        isSpeakingRef.current = true;
-        setStatus("speaking");
-      };
-
-      utterance.onend = () => {
-        if (!window.speechSynthesis.pending && !window.speechSynthesis.speaking) {
-          isSpeakingRef.current = false;
-          if (statusRef.current === "speaking") {
-            setStatus(alwaysListenRef.current ? "wake" : "idle");
-          }
-        }
-      };
-
-      utterance.onerror = () => {
-        isSpeakingRef.current = false;
-      };
-
-      window.speechSynthesis.speak(utterance);
-    },
-    [getPreferredVoice]
-  );
 
   const stopRecognition = useCallback(() => {
-    clearSilenceTimer();
     isListeningRef.current = false;
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.onend = null;
         recognitionRef.current.stop();
       } catch {
-        // Ignore if already stopped
+        // Ignore already-stopped recognition
       }
       recognitionRef.current = null;
     }
-  }, [clearSilenceTimer]);
+  }, []);
 
-  const handleStopAll = useCallback(() => {
-    clearSilenceTimer();
-    finalTranscriptRef.current = "";
-    stopRecognition();
-    stopSpeech();
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
+  const startListening = useCallback(() => {
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setErrorMsg("Speech recognition is not supported in this browser.");
+      setStatus("error");
+      return;
     }
-    setAlwaysListen(false);
-    setStatus("idle");
-  }, [clearSilenceTimer, stopRecognition, stopSpeech]);
+
+    clearTimers();
+    stopSpeech();
+    stopRecognition();
+    setErrorMsg("");
+    finalTranscriptRef.current = "";
+    setTranscript("");
+
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = "en-US";
+
+    recognition.onstart = () => {
+      isListeningRef.current = true;
+      setStatus("listening");
+    };
+
+    recognition.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const piece = event.results[i][0].transcript;
+        if (event.results[i].isFinal) {
+          finalTranscriptRef.current += `${piece} `;
+        } else {
+          interim += piece;
+        }
+      }
+
+      const combined = (finalTranscriptRef.current + interim).trim();
+      if (!combined) return;
+      setTranscript(combined);
+
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        const messageToSend = combined.trim();
+        finalTranscriptRef.current = "";
+        if (silenceTimerRef.current) {
+          clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = null;
+        }
+        if (messageToSend) {
+          sendToStark(messageToSend);
+        }
+      }, SILENCE_DELAY_MS);
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === "no-speech" || event.error === "aborted") return;
+      setErrorMsg(`Mic error: ${event.error}`);
+      setStatus("error");
+      isListeningRef.current = false;
+    };
+
+    recognition.onend = () => {
+      if (isListeningRef.current && statusRef.current === "listening") {
+        try {
+          recognition.start();
+        } catch {
+          // Ignore duplicate start
+        }
+      }
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      setErrorMsg("Could not start microphone.");
+      setStatus("error");
+    }
+  }, [clearTimers, stopRecognition, stopSpeech]);
+
+  const scheduleAutoListen = useCallback(
+    (sessionId) => {
+      if (sessionId !== speechSessionRef.current) return;
+      if (!autoListenRef.current) {
+        setStatus("idle");
+        return;
+      }
+
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+      // Short guard delay so STARK doesn't transcribe its own speaker echo
+      resumeTimerRef.current = setTimeout(() => {
+        if (sessionId !== speechSessionRef.current || !autoListenRef.current) return;
+        startListening();
+      }, 550);
+    },
+    [startListening]
+  );
+
+  const speakChunk = useCallback(
+    (text, sessionId, isLastChunk = false) => {
+      const clean = text
+        .replace(/[*#_`~]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (!clean || mutedRef.current || !("speechSynthesis" in window)) {
+        if (isLastChunk && streamDoneRef.current) {
+          scheduleAutoListen(sessionId);
+        }
+        return;
+      }
+
+      const utterance = new SpeechSynthesisUtterance(clean);
+      utterance.rate = 1.06;
+      utterance.pitch = 0.98;
+
+      const chosen =
+        voices.find((v) => v.voiceURI === selectedVoiceURIRef.current) ||
+        voices[0];
+      if (chosen) utterance.voice = chosen;
+
+      utterance.onstart = () => {
+        if (sessionId === speechSessionRef.current) {
+          setStatus("speaking");
+        }
+      };
+
+      utterance.onend = () => {
+        if (sessionId !== speechSessionRef.current) return;
+        const stillQueued =
+          window.speechSynthesis.pending || window.speechSynthesis.speaking;
+        if (!stillQueued && streamDoneRef.current) {
+          scheduleAutoListen(sessionId);
+        }
+      };
+
+      utterance.onerror = () => {
+        if (sessionId === speechSessionRef.current && streamDoneRef.current) {
+          scheduleAutoListen(sessionId);
+        }
+      };
+
+      window.speechSynthesis.speak(utterance);
+    },
+    [voices, scheduleAutoListen]
+  );
 
   const sendToStark = useCallback(
     async (userMessage) => {
       const cleaned = userMessage.trim();
       if (!cleaned) {
-        setStatus("idle");
+        if (autoListenRef.current) startListening();
+        else setStatus("idle");
         return;
       }
 
@@ -166,6 +321,9 @@ export default function StarkAssistant() {
 
       stopRecognition();
       stopSpeech();
+      streamDoneRef.current = false;
+      const sessionId = speechSessionRef.current;
+
       setErrorMsg("");
       setReply("");
       setStatus("thinking");
@@ -175,7 +333,6 @@ export default function StarkAssistant() {
 
       try {
         const recentHistory = historyRef.current.slice(-8);
-
         const response = await fetch(`${BACKEND_URL}/api/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -208,8 +365,9 @@ export default function StarkAssistant() {
             data?.message ||
             "";
           setReply(fullReply);
+          streamDoneRef.current = true;
           if (fullReply) {
-            speakChunk(fullReply, true);
+            speakChunk(fullReply, sessionId, true);
           }
         } else if (response.body) {
           const reader = response.body.getReader();
@@ -227,7 +385,6 @@ export default function StarkAssistant() {
             for (const rawLine of lines) {
               const line = rawLine.trim();
               if (!line || !line.startsWith("data:")) continue;
-
               const payload = line.slice(5).trim();
               if (payload === "[DONE]") continue;
 
@@ -245,25 +402,29 @@ export default function StarkAssistant() {
                   speechBuffer += delta;
                   setReply(fullReply);
 
-                  // Speak immediately as soon as a sentence completes
                   if (/[.?!\n]\s*$/.test(speechBuffer) && speechBuffer.trim().length > 12) {
-                    speakChunk(speechBuffer, false);
+                    speakChunk(speechBuffer, sessionId, false);
                     speechBuffer = "";
                   }
                 }
               } catch {
-                // Skip non-JSON SSE keep-alive lines
+                // Ignore non-JSON SSE keep-alives
               }
             }
           }
 
+          streamDoneRef.current = true;
           if (speechBuffer.trim()) {
-            speakChunk(speechBuffer, true);
+            speakChunk(speechBuffer, sessionId, true);
+          } else if (
+            mutedRef.current ||
+            (!window.speechSynthesis.speaking && !window.speechSynthesis.pending)
+          ) {
+            scheduleAutoListen(sessionId);
           }
         }
 
         if (fullReply.trim()) {
-          // Save turn to rolling memory
           historyRef.current = [
             ...historyRef.current,
             { role: "user", content: cleaned },
@@ -272,11 +433,6 @@ export default function StarkAssistant() {
         } else {
           setErrorMsg("Backend returned an empty response.");
           setStatus("error");
-          return;
-        }
-
-        if (mutedRef.current || !window.speechSynthesis.speaking) {
-          setStatus(alwaysListenRef.current ? "wake" : "idle");
         }
       } catch (err) {
         if (err.name === "AbortError") return;
@@ -286,116 +442,54 @@ export default function StarkAssistant() {
         abortControllerRef.current = null;
       }
     },
-    [stopRecognition, stopSpeech, speakChunk]
+    [stopRecognition, stopSpeech, speakChunk, scheduleAutoListen, startListening]
   );
 
-  const startListening = useCallback(() => {
-    const SpeechRecognition =
-      window.SpeechRecognition || window.webkitSpeechRecognition;
-
-    if (!SpeechRecognition) {
-      setErrorMsg("Speech recognition is not supported in this browser.");
-      setStatus("error");
-      return;
-    }
-
-    stopSpeech();
-    stopRecognition();
-    clearSilenceTimer();
-    setErrorMsg("");
+  const handleStopAll = useCallback(() => {
+    setAutoListenAfterReply(false);
+    clearTimers();
     finalTranscriptRef.current = "";
-    setTranscript("");
-
-    const recognition = new SpeechRecognition();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-
-    recognition.onstart = () => {
-      isListeningRef.current = true;
-      setStatus("listening");
-    };
-
-    recognition.onresult = (event) => {
-      let interim = "";
-
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const piece = event.results[i][0].transcript;
-        if (event.results[i].isFinal) {
-          finalTranscriptRef.current += `${piece} `;
-        } else {
-          interim += piece;
-        }
-      }
-
-      const combined = (finalTranscriptRef.current + interim).trim();
-      if (!combined) return;
-
-      setTranscript(combined);
-
-      // Reset the 3-second silence timer every time a new word is heard
-      clearSilenceTimer();
-      silenceTimerRef.current = setTimeout(() => {
-        const messageToSend = combined.trim();
-        finalTranscriptRef.current = "";
-        clearSilenceTimer();
-        if (messageToSend) {
-          sendToStark(messageToSend);
-        }
-      }, SILENCE_DELAY_MS);
-    };
-
-    recognition.onerror = (event) => {
-      if (event.error === "no-speech" || event.error === "aborted") return;
-      setErrorMsg(`Mic error: ${event.error}`);
-      setStatus("error");
-      isListeningRef.current = false;
-    };
-
-    // Auto-restart if browser hits ~60s continuous limit before user finishes
-    recognition.onend = () => {
-      if (isListeningRef.current && statusRef.current === "listening") {
-        try {
-          recognition.start();
-        } catch {
-          // Ignore if already running
-        }
-      }
-    };
-
-    recognitionRef.current = recognition;
-    try {
-      recognition.start();
-    } catch {
-      setErrorMsg("Could not start microphone.");
-      setStatus("error");
+    stopRecognition();
+    stopSpeech();
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
-  }, [clearSilenceTimer, sendToStark, stopRecognition, stopSpeech]);
+    setStatus("idle");
+  }, [clearTimers, stopRecognition, stopSpeech]);
 
   const toggleMic = () => {
     if (status === "listening") {
       const pending = (finalTranscriptRef.current || transcript).trim();
       if (pending) {
-        clearSilenceTimer();
         finalTranscriptRef.current = "";
         sendToStark(pending);
       } else {
         handleStopAll();
       }
     } else {
+      setAutoListenAfterReply(true);
       startListening();
     }
   };
 
+  const previewVoice = () => {
+    stopSpeech();
+    streamDoneRef.current = false;
+    speakChunk("Systems online. How are we doing today?", speechSessionRef.current, false);
+  };
+
   useEffect(() => {
     return () => {
-      handleStopAll();
+      clearTimers();
+      stopRecognition();
+      stopSpeech();
+      if (abortControllerRef.current) abortControllerRef.current.abort();
     };
-  }, [handleStopAll]);
+  }, [clearTimers, stopRecognition, stopSpeech]);
 
   const statusLabel = {
-    idle: 'Idle · Tap mic to talk',
-    wake: 'Listening for "Hey Stark"',
+    idle: "Idle · Tap mic to talk",
     listening: "Listening... (3s pause to send)",
     thinking: "Thinking...",
     speaking: "Speaking...",
@@ -411,7 +505,7 @@ export default function StarkAssistant() {
             <span>STARK – Voice Assistant</span>
           </div>
           <p className="mt-1 text-sm text-zinc-400">
-            Tap the mic to talk with NITH AI&apos;s model in a crisp, confident voice.
+            Auto-resumes listening after each reply with a 3-second silence break.
           </p>
         </div>
 
@@ -442,7 +536,7 @@ export default function StarkAssistant() {
               ? "border-emerald-400 bg-emerald-500/20 text-emerald-300 shadow-[0_0_24px_rgba(16,185,129,0.25)]"
               : "border-zinc-700 bg-zinc-900 text-zinc-100 hover:border-zinc-500 hover:bg-zinc-800"
           }`}
-          aria-label={status === "listening" ? "Stop listening" : "Start listening"}
+          aria-label={status === "listening" ? "Send or stop listening" : "Start listening"}
         >
           {status === "listening" ? (
             <Mic className="h-8 w-8" />
@@ -451,24 +545,18 @@ export default function StarkAssistant() {
           )}
         </button>
 
-        <p className="mt-3 text-xs text-zinc-500">
-          {status === "listening"
-            ? "Pause for 3 seconds when done, or tap mic to send now"
-            : "Press the mic button to start talking"}
-        </p>
-
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
           <button
             type="button"
-            onClick={() => setAlwaysListen((prev) => !prev)}
+            onClick={() => setAutoListenAfterReply((prev) => !prev)}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition ${
-              alwaysListen
+              autoListenAfterReply
                 ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
                 : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
             }`}
           >
             <Radio className="h-3.5 w-3.5" />
-            Always listen for &quot;Hey Stark&quot;
+            Auto-listen after reply: {autoListenAfterReply ? "ON" : "OFF"}
           </button>
 
           <button
@@ -491,6 +579,33 @@ export default function StarkAssistant() {
               <Volume2 className="h-3.5 w-3.5" />
             )}
             {muted ? "Unmute voice" : "Mute voice"}
+          </button>
+        </div>
+
+        <div className="mt-3 flex w-full max-w-md items-center gap-2">
+          <select
+            value={selectedVoiceURI}
+            onChange={(e) => setSelectedVoiceURI(e.target.value)}
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 focus:border-zinc-600 focus:outline-none"
+            aria-label="Choose STARK voice"
+          >
+            {voices.length === 0 ? (
+              <option value="">Default system voice</option>
+            ) : (
+              voices.map((v) => (
+                <option key={v.voiceURI} value={v.voiceURI}>
+                  {v.name} ({v.lang})
+                </option>
+              ))
+            )}
+          </select>
+          <button
+            type="button"
+            onClick={previewVoice}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Test
           </button>
         </div>
       </div>

@@ -1,826 +1,527 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Square, Volume2, VolumeX, Sparkles, Radio } from 'lucide-react';
+import React, { useState, useRef, useEffect, useCallback } from "react";
+import { Mic, MicOff, Volume2, VolumeX, Square, Radio, Sparkles } from "lucide-react";
 
-const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL || '').replace(/\/+$/, '');
+const BACKEND_URL = (
+  import.meta.env.VITE_BACKEND_URL ||
+  import.meta.env.VITE_API_BASE_URL ||
+  ""
+).replace(/\/+$/, "");
 
-const WAKE_PHRASES = ['hey stark', 'hey start', 'hi stark', 'a stark'];
-const STOP_PHRASES = ['stop', 'cancel', 'be quiet'];
+const STARK_SYSTEM_PROMPT = `You are STARK, the witty, calm, razor-sharp voice assistant built into Nith AI (created by Nithin A).
+Speak like Tony Stark (Robert Downey Jr.): confident, concise, slightly playful, never robotic.
+Keep replies crisp and conversational (1 to 3 short sentences unless asked for detail) because your output is read aloud.
+Never use markdown symbols like *, #, or bullet lists in spoken replies.`;
 
-// Connects NITH AI's actual model answers with a crisp, RDJ-inspired Stark persona
-const SYSTEM_PROMPT =
-  'You are STARK, the voice assistant inside NITH AI. Match the accuracy and substance of the NITH AI model, delivered with a calm, sharp, slightly witty Robert Downey Jr.-inspired cadence. Keep it very clear and concise: 1-3 short spoken sentences unless the user explicitly asks for detail. No markdown, no URLs, no code blocks.';
-
-function sanitizeForSpeech(raw) {
-  if (!raw) return '';
-  let text = raw;
-
-  text = text.replace(/```[\s\S]*?```/g, " I've put the details on screen. ");
-  text = text.replace(/`([^`]*)`/g, '$1');
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1');
-  text = text.replace(/https?:\/\/\S+/g, " I've put the details on screen. ");
-  text = text.replace(/^[#>\-*+]\s+/gm, '');
-  text = text.replace(/\*{1,3}|_{1,3}|~~|#/g, '');
-  text = text.replace(/\s+/g, ' ').trim();
-
-  text = text.replace(
-    /(I've put the details on screen\.\s*){2,}/gi,
-    "I've put the details on screen. "
-  );
-
-  return text;
-}
-
-function pickBestVoice(voices) {
-  if (!voices || voices.length === 0) return null;
-
-  const maleHint =
-    /(male|ravi|prabhat|madhav|daniel|george|oliver|david|mark|alex|aaron|guy|ryan|andrew)/i;
-  const preferredLangs = ['en-GB', 'en-US', 'en-IN'];
-
-  for (const lang of preferredLangs) {
-    const match = voices.find(
-      (v) => v.lang && v.lang.toLowerCase() === lang.toLowerCase() && maleHint.test(v.name)
-    );
-    if (match) return match;
-  }
-
-  for (const lang of preferredLangs) {
-    const match = voices.find((v) => v.lang && v.lang.toLowerCase() === lang.toLowerCase());
-    if (match) return match;
-  }
-
-  return voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('en')) || voices[0];
-}
-
-function extractSentences(buffer) {
-  const sentences = [];
-  const regex = /[^.!?]+[.!?]+(?=\s|$)/g;
-  let lastIndex = 0;
-  let match;
-
-  while ((match = regex.exec(buffer)) !== null) {
-    const chunk = match[0].trim();
-    if (chunk) sentences.push(chunk);
-    lastIndex = regex.lastIndex;
-  }
-
-  return {
-    sentences,
-    remainder: buffer.slice(lastIndex),
-  };
-}
-
-const STATUS_META = {
-  idle: { label: 'Idle · Waiting for "Hey Stark"', dot: 'bg-[#A0A0A0]' },
-  listening: { label: 'Listening…', dot: 'bg-white' },
-  thinking: { label: 'Thinking…', dot: 'bg-[#A0A0A0]' },
-  speaking: { label: 'Speaking…', dot: 'bg-white' },
-};
+const SILENCE_DELAY_MS = 3000; // Wait 3 full seconds of silence before thinking
 
 export default function StarkAssistant() {
-  const SpeechRecognitionAPI =
-    typeof window !== 'undefined'
-      ? window.SpeechRecognition || window.webkitSpeechRecognition
-      : null;
-  const isSupported = Boolean(
-    SpeechRecognitionAPI && typeof window !== 'undefined' && 'speechSynthesis' in window
-  );
-
-  const [status, setStatus] = useState('idle');
+  const [status, setStatus] = useState("idle"); // idle | wake | listening | thinking | speaking | error
+  const [transcript, setTranscript] = useState("");
+  const [reply, setReply] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [muted, setMuted] = useState(false);
   const [alwaysListen, setAlwaysListen] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [transcript, setTranscript] = useState('');
-  const [reply, setReply] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
-
-  const statusRef = useRef('idle');
-  const alwaysListenRef = useRef(false);
-  const isMutedRef = useRef(false);
-  const mountedRef = useRef(true);
 
   const recognitionRef = useRef(null);
-  const restartTimerRef = useRef(null);
-  const restartCountRef = useRef(0);
-  const abortControllerRef = useRef(null);
-  const slowTimerRef = useRef(null);
-
-  const selectedVoiceRef = useRef(null);
-  const speechQueueRef = useRef([]);
-  const isSpeakingQueueRef = useRef(false);
-  const streamDoneRef = useRef(false);
+  const silenceTimerRef = useRef(null);
+  const finalTranscriptRef = useRef("");
   const historyRef = useRef([]);
+  const abortControllerRef = useRef(null);
 
-  const updateStatus = useCallback((next) => {
-    statusRef.current = next;
-    if (mountedRef.current) setStatus(next);
-  }, []);
+  const statusRef = useRef("idle");
+  const mutedRef = useRef(false);
+  const alwaysListenRef = useRef(false);
+  const isListeningRef = useRef(false);
+  const isSpeakingRef = useRef(false);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+    if (muted && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, [muted]);
 
   useEffect(() => {
     alwaysListenRef.current = alwaysListen;
   }, [alwaysListen]);
 
-  useEffect(() => {
-    isMutedRef.current = isMuted;
-    if (isMuted && typeof window !== 'undefined' && window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-      speechQueueRef.current = [];
-      isSpeakingQueueRef.current = false;
-    }
-  }, [isMuted]);
-
-  useEffect(() => {
-    if (!isSupported) return;
-
-    const loadVoices = () => {
-      const list = window.speechSynthesis.getVoices() || [];
-      if (list.length > 0) {
-        selectedVoiceRef.current = pickBestVoice(list);
-      }
-    };
-
-    loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
-
-    return () => {
-      window.speechSynthesis.onvoiceschanged = null;
-    };
-  }, [isSupported]);
-
-  const stopRecognition = useCallback(() => {
-    if (restartTimerRef.current) {
-      clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = null;
-    }
-    const rec = recognitionRef.current;
-    if (rec) {
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.stop();
-      } catch {
-        // Ignore
-      }
-      recognitionRef.current = null;
+  const clearSilenceTimer = useCallback(() => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
     }
   }, []);
 
-  const startWakeListenerRef = useRef(() => {});
+  const stopSpeech = useCallback(() => {
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    isSpeakingRef.current = false;
+  }, []);
 
-  const finishSpeakingTurn = useCallback(() => {
-    if (!mountedRef.current) return;
-    isSpeakingQueueRef.current = false;
-    speechQueueRef.current = [];
-    updateStatus('idle');
+  const getPreferredVoice = useCallback(() => {
+    if (!("speechSynthesis" in window)) return null;
+    const voices = window.speechSynthesis.getVoices();
+    return (
+      voices.find(
+        (v) =>
+          v.lang.startsWith("en") &&
+          /google uk english male|daniel|microsoft mark|microsoft guy|google us english/i.test(
+            v.name
+          )
+      ) ||
+      voices.find((v) => v.lang.startsWith("en")) ||
+      null
+    );
+  }, []);
 
-    if (alwaysListenRef.current) {
-      restartTimerRef.current = setTimeout(() => {
-        if (mountedRef.current && alwaysListenRef.current && statusRef.current === 'idle') {
-          startWakeListenerRef.current();
+  const speakChunk = useCallback(
+    (text, isFinalChunk = false) => {
+      const clean = text
+        .replace(/[*#_`~]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!clean || mutedRef.current || !("speechSynthesis" in window)) {
+        if (isFinalChunk && !window.speechSynthesis.speaking) {
+          isSpeakingRef.current = false;
+          setStatus(alwaysListenRef.current ? "wake" : "idle");
         }
-      }, 450);
-    }
-  }, [updateStatus]);
-
-  const pumpSpeechQueue = useCallback(() => {
-    if (!mountedRef.current) return;
-    if (isMutedRef.current) {
-      speechQueueRef.current = [];
-      if (streamDoneRef.current) finishSpeakingTurn();
-      return;
-    }
-    if (isSpeakingQueueRef.current) return;
-
-    const nextText = speechQueueRef.current.shift();
-    if (!nextText) {
-      if (streamDoneRef.current) finishSpeakingTurn();
-      return;
-    }
-
-    isSpeakingQueueRef.current = true;
-    updateStatus('speaking');
-    stopRecognition();
-
-    const utterance = new SpeechSynthesisUtterance(nextText);
-    if (selectedVoiceRef.current) utterance.voice = selectedVoiceRef.current;
-    utterance.rate = 1.0;
-    utterance.pitch = 0.92;
-
-    utterance.onend = () => {
-      isSpeakingQueueRef.current = false;
-      pumpSpeechQueue();
-    };
-    utterance.onerror = () => {
-      isSpeakingQueueRef.current = false;
-      pumpSpeechQueue();
-    };
-
-    try {
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      isSpeakingQueueRef.current = false;
-      pumpSpeechQueue();
-    }
-  }, [finishSpeakingTurn, stopRecognition, updateStatus]);
-
-  const speakSentence = useCallback(
-    (text) => {
-      const clean = sanitizeForSpeech(text);
-      if (!clean || isMutedRef.current) return;
-      speechQueueRef.current.push(clean);
-      pumpSpeechQueue();
-    },
-    [pumpSpeechQueue]
-  );
-
-  const speakImmediate = useCallback(
-    (text, onDone) => {
-      if (!isSupported || isMutedRef.current) {
-        if (onDone) onDone();
         return;
       }
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore
-      }
-      stopRecognition();
 
-      const utterance = new SpeechSynthesisUtterance(sanitizeForSpeech(text));
-      if (selectedVoiceRef.current) utterance.voice = selectedVoiceRef.current;
-      utterance.rate = 1.0;
-      utterance.pitch = 0.92;
+      const utterance = new SpeechSynthesisUtterance(clean);
+      utterance.rate = 1.15; // Crisp, snappy pace
+      utterance.pitch = 0.95;
 
-      let called = false;
-      const done = () => {
-        if (!called) {
-          called = true;
-          if (onDone) onDone();
+      const voice = getPreferredVoice();
+      if (voice) utterance.voice = voice;
+
+      utterance.onstart = () => {
+        isSpeakingRef.current = true;
+        setStatus("speaking");
+      };
+
+      utterance.onend = () => {
+        if (!window.speechSynthesis.pending && !window.speechSynthesis.speaking) {
+          isSpeakingRef.current = false;
+          if (statusRef.current === "speaking") {
+            setStatus(alwaysListenRef.current ? "wake" : "idle");
+          }
         }
       };
 
-      utterance.onend = done;
-      utterance.onerror = done;
+      utterance.onerror = () => {
+        isSpeakingRef.current = false;
+      };
 
-      try {
-        window.speechSynthesis.speak(utterance);
-      } catch {
-        done();
-      }
+      window.speechSynthesis.speak(utterance);
     },
-    [isSupported, stopRecognition]
+    [getPreferredVoice]
   );
 
-  const stopAll = useCallback(() => {
-    if (slowTimerRef.current) {
-      clearTimeout(slowTimerRef.current);
-      slowTimerRef.current = null;
+  const stopRecognition = useCallback(() => {
+    clearSilenceTimer();
+    isListeningRef.current = false;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore if already stopped
+      }
+      recognitionRef.current = null;
     }
+  }, [clearSilenceTimer]);
+
+  const handleStopAll = useCallback(() => {
+    clearSilenceTimer();
+    finalTranscriptRef.current = "";
+    stopRecognition();
+    stopSpeech();
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
-    speechQueueRef.current = [];
-    isSpeakingQueueRef.current = false;
-    streamDoneRef.current = true;
+    setAlwaysListen(false);
+    setStatus("idle");
+  }, [clearSilenceTimer, stopRecognition, stopSpeech]);
 
-    if (typeof window !== 'undefined' && window.speechSynthesis) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore
-      }
-    }
-
-    stopRecognition();
-    updateStatus('idle');
-
-    if (alwaysListenRef.current && mountedRef.current) {
-      restartTimerRef.current = setTimeout(() => {
-        if (mountedRef.current && alwaysListenRef.current && statusRef.current === 'idle') {
-          startWakeListenerRef.current();
-        }
-      }, 500);
-    }
-  }, [stopRecognition, updateStatus]);
-
-  const askBackend = useCallback(
-    async (question) => {
-      const trimmed = question.trim();
-      if (!trimmed) {
-        updateStatus('idle');
-        if (alwaysListenRef.current) startWakeListenerRef.current();
+  const sendToStark = useCallback(
+    async (userMessage) => {
+      const cleaned = userMessage.trim();
+      if (!cleaned) {
+        setStatus("idle");
         return;
       }
 
       if (!BACKEND_URL) {
-        setErrorMsg('VITE_BACKEND_URL is not configured.');
-        speakImmediate("Sorry, I couldn't reach the server.", () => finishSpeakingTurn());
+        setErrorMsg("VITE_BACKEND_URL is not configured.");
+        setStatus("error");
         return;
       }
 
-      setErrorMsg('');
-      setReply('');
-      updateStatus('thinking');
-      streamDoneRef.current = false;
-      speechQueueRef.current = [];
-      isSpeakingQueueRef.current = false;
+      stopRecognition();
+      stopSpeech();
+      setErrorMsg("");
+      setReply("");
+      setStatus("thinking");
 
-      if (abortControllerRef.current) abortControllerRef.current.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
-      let gotFirstToken = false;
-      slowTimerRef.current = setTimeout(() => {
-        if (!gotFirstToken && mountedRef.current && statusRef.current === 'thinking') {
-          speakSentence("One moment, I'm thinking.");
-        }
-      }, 5000);
-
-      const messagesPayload = [
-        { role: 'system', content: SYSTEM_PROMPT },
-        ...historyRef.current.slice(-10),
-        { role: 'user', content: trimmed },
-      ];
-
-      let fullReply = '';
-      let sentenceBuffer = '';
-      let insideCodeBlock = false;
-      let mentionedCodeBlock = false;
-
       try {
-        const res = await fetch(`${BACKEND_URL}/api/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: 'auto',
-            messages: messagesPayload,
-            stream: true,
-          }),
+        const recentHistory = historyRef.current.slice(-8);
+
+        const response = await fetch(`${BACKEND_URL}/api/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
           signal: controller.signal,
+          body: JSON.stringify({
+            model: "auto",
+            stream: true,
+            messages: [
+              { role: "system", content: STARK_SYSTEM_PROMPT },
+              ...recentHistory,
+              { role: "user", content: cleaned },
+            ],
+          }),
         });
 
-        if (!res.ok || !res.body) {
-          throw new Error(`HTTP ${res.status}`);
+        if (!response.ok) {
+          throw new Error(`Server returned ${response.status}`);
         }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let sseBuffer = '';
+        const contentType = response.headers.get("content-type") || "";
+        let fullReply = "";
+        let speechBuffer = "";
 
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
+        if (contentType.includes("application/json")) {
+          const data = await response.json();
+          fullReply =
+            data?.choices?.[0]?.message?.content ||
+            data?.reply ||
+            data?.content ||
+            data?.message ||
+            "";
+          setReply(fullReply);
+          if (fullReply) {
+            speakChunk(fullReply, true);
+          }
+        } else if (response.body) {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let lineBuffer = "";
 
-          sseBuffer += decoder.decode(value, { stream: true });
-          const lines = sseBuffer.split(/\r?\n/);
-          sseBuffer = lines.pop() || '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
 
-          for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith('data:')) continue;
+            lineBuffer += decoder.decode(value, { stream: true });
+            const lines = lineBuffer.split("\n");
+            lineBuffer = lines.pop() || "";
 
-            const dataStr = line.slice(5).trim();
-            if (dataStr === '[DONE]') continue;
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line || !line.startsWith("data:")) continue;
 
-            let parsed;
-            try {
-              parsed = JSON.parse(dataStr);
-            } catch {
-              continue;
-            }
+              const payload = line.slice(5).trim();
+              if (payload === "[DONE]") continue;
 
-            const delta = parsed?.choices?.[0]?.delta?.content;
-            if (!delta) continue;
+              try {
+                const parsed = JSON.parse(payload);
+                const delta =
+                  parsed?.choices?.[0]?.delta?.content ??
+                  parsed?.choices?.[0]?.message?.content ??
+                  parsed?.content ??
+                  parsed?.reply ??
+                  "";
 
-            if (!gotFirstToken) {
-              gotFirstToken = true;
-              if (slowTimerRef.current) {
-                clearTimeout(slowTimerRef.current);
-                slowTimerRef.current = null;
-              }
-            }
+                if (delta) {
+                  fullReply += delta;
+                  speechBuffer += delta;
+                  setReply(fullReply);
 
-            fullReply += delta;
-            if (mountedRef.current) setReply(fullReply);
-
-            const fenceMatches = delta.match(/```/g);
-            if (fenceMatches) {
-              for (let i = 0; i < fenceMatches.length; i += 1) {
-                insideCodeBlock = !insideCodeBlock;
-                if (insideCodeBlock && !mentionedCodeBlock) {
-                  mentionedCodeBlock = true;
-                  speakSentence("I've put the details on screen.");
+                  // Speak immediately as soon as a sentence completes
+                  if (/[.?!\n]\s*$/.test(speechBuffer) && speechBuffer.trim().length > 12) {
+                    speakChunk(speechBuffer, false);
+                    speechBuffer = "";
+                  }
                 }
+              } catch {
+                // Skip non-JSON SSE keep-alive lines
               }
-              continue;
             }
+          }
 
-            if (insideCodeBlock) continue;
-
-            sentenceBuffer += delta;
-            const { sentences, remainder } = extractSentences(sentenceBuffer);
-            sentenceBuffer = remainder;
-
-            for (const s of sentences) {
-              speakSentence(s);
-            }
+          if (speechBuffer.trim()) {
+            speakChunk(speechBuffer, true);
           }
         }
 
-        if (sentenceBuffer.trim() && !insideCodeBlock) {
-          speakSentence(sentenceBuffer.trim());
-        }
-
         if (fullReply.trim()) {
+          // Save turn to rolling memory
           historyRef.current = [
-            ...historyRef.current.slice(-10),
-            { role: 'user', content: trimmed },
-            { role: 'assistant', content: fullReply.trim() },
-          ];
+            ...historyRef.current,
+            { role: "user", content: cleaned },
+            { role: "assistant", content: fullReply.trim() },
+          ].slice(-10);
+        } else {
+          setErrorMsg("Backend returned an empty response.");
+          setStatus("error");
+          return;
         }
 
-        streamDoneRef.current = true;
-        if (!isSpeakingQueueRef.current && speechQueueRef.current.length === 0) {
-          finishSpeakingTurn();
+        if (mutedRef.current || !window.speechSynthesis.speaking) {
+          setStatus(alwaysListenRef.current ? "wake" : "idle");
         }
       } catch (err) {
-        if (err.name === 'AbortError') return;
+        if (err.name === "AbortError") return;
         setErrorMsg("Sorry, I couldn't reach the server.");
-        streamDoneRef.current = true;
-        speakImmediate("Sorry, I couldn't reach the server.", () => finishSpeakingTurn());
+        setStatus("error");
       } finally {
-        if (slowTimerRef.current) {
-          clearTimeout(slowTimerRef.current);
-          slowTimerRef.current = null;
-        }
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
-        }
+        abortControllerRef.current = null;
       }
     },
-    [finishSpeakingTurn, speakImmediate, speakSentence, updateStatus]
+    [stopRecognition, stopSpeech, speakChunk]
   );
 
-  const startQuestionListener = useCallback(() => {
-    if (!isSupported || !mountedRef.current) return;
+  const startListening = useCallback(() => {
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setErrorMsg("Speech recognition is not supported in this browser.");
+      setStatus("error");
+      return;
+    }
+
+    stopSpeech();
     stopRecognition();
+    clearSilenceTimer();
+    setErrorMsg("");
+    finalTranscriptRef.current = "";
+    setTranscript("");
 
-    const rec = new SpeechRecognitionAPI();
-    rec.lang = 'en-IN';
-    rec.continuous = false;
-    rec.interimResults = true;
-    rec.maxAlternatives = 1;
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = "en-US";
 
-    let finalQuestion = '';
-    let silenceTimer = null;
-    let submitted = false;
-
-    const submitQuestion = () => {
-      if (submitted) return;
-      submitted = true;
-      if (silenceTimer) clearTimeout(silenceTimer);
-      stopRecognition();
-      askBackend(finalQuestion);
+    recognition.onstart = () => {
+      isListeningRef.current = true;
+      setStatus("listening");
     };
 
-    rec.onresult = (event) => {
-      let interim = '';
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const chunk = event.results[i][0].transcript;
+    recognition.onresult = (event) => {
+      let interim = "";
+
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const piece = event.results[i][0].transcript;
         if (event.results[i].isFinal) {
-          finalQuestion += ` ${chunk}`;
+          finalTranscriptRef.current += `${piece} `;
         } else {
-          interim += chunk;
+          interim += piece;
         }
       }
 
-      const combined = `${finalQuestion} ${interim}`.trim();
-      if (mountedRef.current) setTranscript(combined);
+      const combined = (finalTranscriptRef.current + interim).trim();
+      if (!combined) return;
 
-      const lower = combined.toLowerCase();
-      if (STOP_PHRASES.some((p) => lower === p || lower.endsWith(` ${p}`))) {
-        submitted = true;
-        if (silenceTimer) clearTimeout(silenceTimer);
-        stopAll();
-        return;
-      }
+      setTranscript(combined);
 
-      if (silenceTimer) clearTimeout(silenceTimer);
-      silenceTimer = setTimeout(submitQuestion, 1400);
-    };
-
-    rec.onerror = (event) => {
-      if (event.error === 'not-allowed') {
-        setErrorMsg('Microphone permission denied. Please allow mic access in your browser settings.');
-        setAlwaysListen(false);
-        updateStatus('idle');
-      } else if (event.error === 'audio-capture') {
-        setErrorMsg('No microphone detected. Check your audio input device.');
-        updateStatus('idle');
-      } else if (event.error === 'network') {
-        setErrorMsg('Speech recognition network error. Check your connection.');
-        updateStatus('idle');
-      } else if (event.error === 'no-speech') {
-        updateStatus('idle');
-        if (alwaysListenRef.current) startWakeListenerRef.current();
-      }
-    };
-
-    rec.onend = () => {
-      if (!submitted && finalQuestion.trim()) {
-        submitQuestion();
-      } else if (!submitted && statusRef.current === 'listening') {
-        updateStatus('idle');
-        if (alwaysListenRef.current) {
-          restartTimerRef.current = setTimeout(() => {
-            if (mountedRef.current && alwaysListenRef.current && statusRef.current === 'idle') {
-              startWakeListenerRef.current();
-            }
-          }, 400);
+      // Reset the 3-second silence timer every time a new word is heard
+      clearSilenceTimer();
+      silenceTimerRef.current = setTimeout(() => {
+        const messageToSend = combined.trim();
+        finalTranscriptRef.current = "";
+        clearSilenceTimer();
+        if (messageToSend) {
+          sendToStark(messageToSend);
         }
-      }
+      }, SILENCE_DELAY_MS);
     };
 
-    recognitionRef.current = rec;
-    try {
-      rec.start();
-    } catch {
-      updateStatus('idle');
-    }
-  }, [SpeechRecognitionAPI, askBackend, isSupported, stopAll, stopRecognition, updateStatus]);
-
-  const activateStark = useCallback(() => {
-    if (!isSupported) return;
-    setErrorMsg('');
-    setTranscript('');
-    updateStatus('listening');
-
-    speakImmediate("Yes, I'm listening", () => {
-      if (mountedRef.current && statusRef.current === 'listening') {
-        startQuestionListener();
-      }
-    });
-  }, [isSupported, speakImmediate, startQuestionListener, updateStatus]);
-
-  const startWakeListener = useCallback(() => {
-    if (!isSupported || !mountedRef.current || !alwaysListenRef.current) return;
-    if (statusRef.current !== 'idle') return;
-
-    stopRecognition();
-
-    const rec = new SpeechRecognitionAPI();
-    rec.lang = 'en-IN';
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.maxAlternatives = 1;
-
-    rec.onresult = (event) => {
-      restartCountRef.current = 0;
-      let live = '';
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        live += ` ${event.results[i][0].transcript}`;
-      }
-      const lower = live.toLowerCase().trim();
-
-      if (STOP_PHRASES.some((p) => lower.includes(p)) && statusRef.current === 'speaking') {
-        stopAll();
-        return;
-      }
-
-      if (WAKE_PHRASES.some((phrase) => lower.includes(phrase))) {
-        stopRecognition();
-        activateStark();
-      }
+    recognition.onerror = (event) => {
+      if (event.error === "no-speech" || event.error === "aborted") return;
+      setErrorMsg(`Mic error: ${event.error}`);
+      setStatus("error");
+      isListeningRef.current = false;
     };
 
-    rec.onerror = (event) => {
-      if (event.error === 'not-allowed') {
-        setErrorMsg('Microphone permission denied. Please allow mic access to use "Hey Stark".');
-        setAlwaysListen(false);
-        stopRecognition();
-      } else if (event.error === 'audio-capture') {
-        setErrorMsg('No microphone found. Please connect a mic and try again.');
-        setAlwaysListen(false);
-        stopRecognition();
-      } else if (event.error === 'network') {
-        setErrorMsg('Speech recognition encountered a network error.');
-      }
-    };
-
-    rec.onend = () => {
-      recognitionRef.current = null;
-      if (!mountedRef.current || !alwaysListenRef.current || statusRef.current !== 'idle') return;
-
-      if (restartCountRef.current >= 10) {
-        setErrorMsg('Voice listener paused after repeated restarts. Toggle it off and back on to retry.');
-        setAlwaysListen(false);
-        return;
-      }
-
-      restartCountRef.current += 1;
-      restartTimerRef.current = setTimeout(() => {
-        if (mountedRef.current && alwaysListenRef.current && statusRef.current === 'idle') {
-          startWakeListenerRef.current();
-        }
-      }, 600);
-    };
-
-    recognitionRef.current = rec;
-    try {
-      rec.start();
-    } catch {
-      // Ignore
-    }
-  }, [SpeechRecognitionAPI, activateStark, isSupported, stopAll, stopRecognition]);
-
-  useEffect(() => {
-    startWakeListenerRef.current = startWakeListener;
-  }, [startWakeListener]);
-
-  useEffect(() => {
-    if (!isSupported) return;
-    if (alwaysListen) {
-      restartCountRef.current = 0;
-      setErrorMsg('');
-      if (statusRef.current === 'idle') startWakeListener();
-    } else if (statusRef.current === 'idle') {
-      stopRecognition();
-    }
-  }, [alwaysListen, isSupported, startWakeListener, stopRecognition]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
-      if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      if (abortControllerRef.current) abortControllerRef.current.abort();
-      stopRecognition();
-      if (typeof window !== 'undefined' && window.speechSynthesis) {
+    // Auto-restart if browser hits ~60s continuous limit before user finishes
+    recognition.onend = () => {
+      if (isListeningRef.current && statusRef.current === "listening") {
         try {
-          window.speechSynthesis.cancel();
+          recognition.start();
         } catch {
-          // Ignore
+          // Ignore if already running
         }
       }
     };
-  }, [stopRecognition]);
 
-  const handleMicClick = () => {
-    if (status === 'idle') {
-      activateStark();
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      setErrorMsg("Could not start microphone.");
+      setStatus("error");
+    }
+  }, [clearSilenceTimer, sendToStark, stopRecognition, stopSpeech]);
+
+  const toggleMic = () => {
+    if (status === "listening") {
+      const pending = (finalTranscriptRef.current || transcript).trim();
+      if (pending) {
+        clearSilenceTimer();
+        finalTranscriptRef.current = "";
+        sendToStark(pending);
+      } else {
+        handleStopAll();
+      }
     } else {
-      stopAll();
+      startListening();
     }
   };
 
-  if (!isSupported) {
-    return (
-      <section className="rounded-2xl border border-[#303030] bg-[#171717] p-6 text-white">
-        <div className="flex items-center gap-2 mb-2">
-          <Sparkles className="h-5 w-5 text-white"/>
-          <h2 className="text-lg font-semibold">STARK – Voice Assistant</h2>
-        </div>
-        <p className="text-sm text-[#A0A0A0]">Voice works best in Chrome or Edge.</p>
-      </section>
-    );
-  }
+  useEffect(() => {
+    return () => {
+      handleStopAll();
+    };
+  }, [handleStopAll]);
 
-  const meta = STATUS_META[status];
-  const isActive = status !== 'idle';
+  const statusLabel = {
+    idle: 'Idle · Tap mic to talk',
+    wake: 'Listening for "Hey Stark"',
+    listening: "Listening... (3s pause to send)",
+    thinking: "Thinking...",
+    speaking: "Speaking...",
+    error: "Error",
+  }[status];
 
   return (
-    <section
-      aria-label="STARK Voice Assistant"
-      className="rounded-2xl border border-[#303030] bg-[#171717] p-6 text-white"
-    >
-      <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+    <div className="w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 p-6 text-zinc-100 shadow-xl backdrop-blur">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-5 w-5 text-white"/>
-            <h2 className="text-xl font-semibold tracking-tight text-white">
-              STARK – Voice Assistant
-            </h2>
+          <div className="flex items-center gap-2 text-lg font-semibold tracking-tight">
+            <Sparkles className="h-5 w-5 text-zinc-300" />
+            <span>STARK – Voice Assistant</span>
           </div>
-          <p className="mt-1 text-sm text-[#A0A0A0]">
-            Tap the mic or say <span className="text-white">&ldquo;Hey Stark&rdquo;</span> to talk
-            with NITH AI&apos;s model in a crisp, confident voice.
+          <p className="mt-1 text-sm text-zinc-400">
+            Tap the mic to talk with NITH AI&apos;s model in a crisp, confident voice.
           </p>
         </div>
 
-        <div className="mt-3 inline-flex w-fit items-center gap-2 rounded-full border border-[#303030] bg-[#212121] px-3 py-1.5 text-xs text-[#A0A0A0] sm:mt-0">
+        <span className="inline-flex items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-300">
           <span
-            className={`h-2 w-2 rounded-full ${meta.dot} ${isActive ? 'animate-pulse' : ''}`}
+            className={`h-2 w-2 rounded-full ${
+              status === "listening"
+                ? "animate-pulse bg-emerald-400"
+                : status === "thinking"
+                ? "animate-pulse bg-amber-400"
+                : status === "speaking"
+                ? "animate-pulse bg-sky-400"
+                : status === "error"
+                ? "bg-red-500"
+                : "bg-zinc-500"
+            }`}
           />
-          <span>{meta.label}</span>
-        </div>
+          {statusLabel}
+        </span>
       </div>
 
-      <div className="my-8 flex flex-col items-center justify-center">
-        <div className="relative flex items-center justify-center">
-          {(isActive || alwaysListen) && (
-            <span
-              aria-hidden="true"
-              className={`absolute h-28 w-28 rounded-full border ${
-                isActive
-                  ? 'animate-ping border-white/40'
-                  : 'animate-pulse border-[#A0A0A0]/40'
-              }`}
-            />
+      <div className="mt-6 flex flex-col items-center">
+        <button
+          type="button"
+          onClick={toggleMic}
+          className={`flex h-20 w-20 items-center justify-center rounded-full border transition ${
+            status === "listening"
+              ? "border-emerald-400 bg-emerald-500/20 text-emerald-300 shadow-[0_0_24px_rgba(16,185,129,0.25)]"
+              : "border-zinc-700 bg-zinc-900 text-zinc-100 hover:border-zinc-500 hover:bg-zinc-800"
+          }`}
+          aria-label={status === "listening" ? "Stop listening" : "Start listening"}
+        >
+          {status === "listening" ? (
+            <Mic className="h-8 w-8" />
+          ) : (
+            <MicOff className="h-8 w-8" />
           )}
+        </button>
+
+        <p className="mt-3 text-xs text-zinc-500">
+          {status === "listening"
+            ? "Pause for 3 seconds when done, or tap mic to send now"
+            : "Press the mic button to start talking"}
+        </p>
+
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAlwaysListen((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition ${
+              alwaysListen
+                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+          >
+            <Radio className="h-3.5 w-3.5" />
+            Always listen for &quot;Hey Stark&quot;
+          </button>
 
           <button
             type="button"
-            onClick={handleMicClick}
-            aria-label={isActive ? 'Stop STARK' : 'Activate STARK voice assistant'}
-            className={`relative z-10 flex h-24 w-24 items-center justify-center rounded-full border transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-white focus:ring-offset-2 focus:ring-offset-[#171717] ${
-              isActive
-                ? 'border-white bg-white text-[#171717] shadow-lg shadow-white/10'
-                : 'border-[#303030] bg-[#303030] text-white hover:border-white hover:bg-[#212121]'
-            }`}
+            onClick={handleStopAll}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 transition hover:bg-zinc-800"
           >
-            {isActive ? <Mic className="h-9 w-9"/> : <MicOff className="h-9 w-9"/>}
+            <Square className="h-3.5 w-3.5" />
+            Stop
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMuted((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 transition hover:bg-zinc-800"
+          >
+            {muted ? (
+              <VolumeX className="h-3.5 w-3.5" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5" />
+            )}
+            {muted ? "Unmute voice" : "Mute voice"}
           </button>
         </div>
-
-        <p className="mt-4 text-xs text-[#A0A0A0]">
-          {status === 'idle' && 'Press the mic button (or Space / Enter when focused) to start'}
-          {status === 'listening' && 'Listening… say "stop" anytime to cancel'}
-          {status === 'thinking' && 'Thinking…'}
-          {status === 'speaking' && 'Speaking… click Stop or say "be quiet" to interrupt'}
-        </p>
       </div>
 
-      <div className="flex flex-wrap items-center justify-center gap-3">
-        <button
-          type="button"
-          role="switch"
-          aria-checked={alwaysListen}
-          aria-label="Always listen for Hey Stark"
-          onClick={() => setAlwaysListen((prev) => !prev)}
-          className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-white ${
-            alwaysListen
-              ? 'border-white bg-white text-[#171717]'
-              : 'border-[#303030] bg-[#303030] text-white hover:border-[#A0A0A0]'
-          }`}
-        >
-          <Radio className="h-4 w-4"/>
-          <span>Always listen for &ldquo;Hey Stark&rdquo;</span>
-        </button>
-
-        <button
-          type="button"
-          aria-label="Stop speaking"
-          onClick={stopAll}
-          disabled={!isActive}
-          className="inline-flex items-center gap-2 rounded-xl border border-[#303030] bg-[#303030] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:border-white disabled:cursor-not-allowed disabled:opacity-40 focus:outline-none focus:ring-2 focus:ring-white"
-        >
-          <Square className="h-3.5 w-3.5 fill-current"/>
-          <span>Stop</span>
-        </button>
-
-        <button
-          type="button"
-          aria-pressed={isMuted}
-          aria-label={isMuted ? 'Unmute voice' : 'Mute voice'}
-          onClick={() => setIsMuted((prev) => !prev)}
-          className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-white ${
-            isMuted
-              ? 'border-white bg-[#212121] text-white'
-              : 'border-[#303030] bg-[#303030] text-white hover:border-[#A0A0A0]'
-          }`}
-        >
-          {isMuted ? <VolumeX className="h-4 w-4"/> : <Volume2 className="h-4 w-4"/>}
-          <span>{isMuted ? 'Muted' : 'Mute voice'}</span>
-        </button>
-      </div>
-
-      {(transcript || reply) && (
-        <div className="mt-6 space-y-3 rounded-xl border border-[#303030] bg-[#212121] p-4">
+      {(transcript || reply || errorMsg) && (
+        <div className="mt-6 space-y-3">
           {transcript && (
-            <div>
-              <p className="text-[11px] uppercase tracking-wider text-[#A0A0A0]">You</p>
-              <p className="mt-0.5 text-sm text-white">{transcript}</p>
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                You
+              </div>
+              <p className="mt-1 text-sm text-zinc-100">{transcript}</p>
             </div>
           )}
-          {reply && (
-            <div className={transcript ? 'border-t border-[#303030] pt-3' : ''}>
-              <p className="text-[11px] uppercase tracking-wider text-[#A0A0A0]">STARK</p>
-              <p className="mt-0.5 text-sm leading-relaxed text-white">{reply}</p>
-            </div>
-          )}
-        </div>
-      )}
 
-      {errorMsg && (
-        <div
-          role="alert"
-          className="mt-4 rounded-xl border border-[#A0A0A0]/40 bg-[#212121] px-4 py-2.5 text-xs text-white"
-        >
-          {errorMsg}
+          {reply && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                STARK
+              </div>
+              <p className="mt-1 text-sm text-zinc-200">{reply}</p>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="rounded-xl border border-red-900/60 bg-red-950/40 p-3.5 text-sm text-red-300">
+              {errorMsg}
+            </div>
+          )}
         </div>
       )}
-    </section>
+    </div>
   );
 }

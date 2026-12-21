@@ -1,4 +1,4 @@
-import StarkAssistant from './StarkAssistant';
+
 import { ArrowUpRight, Globe2 } from 'lucide-react';
 
 export default function FounderPage({ onBack }) {
@@ -138,7 +138,7 @@ export default function FounderPage({ onBack }) {
         </article>
 
         <div className="mt-8">
-          <StarkAssistant />
+        
         </div>
 
         <footer className="founder-footer">

@@ -36,6 +36,44 @@ function sanitizeForSpeech(text) {
     .trim();
 }
 
+function extractChunk(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  if (typeof obj.delta === "string") return obj.delta;
+  if (typeof obj.content === "string") return obj.content;
+  if (typeof obj.token === "string") return obj.token;
+  if (typeof obj.response === "string") return obj.response;
+  if (typeof obj.text === "string") return obj.text;
+  if (typeof obj.answer === "string") return obj.answer;
+  if (typeof obj.output === "string") return obj.output;
+  if (obj.delta && typeof obj.delta.content === "string") {
+    return obj.delta.content;
+  }
+  if (Array.isArray(obj.choices) && obj.choices[0]) {
+    return (
+      obj.choices[0].delta?.content ||
+      obj.choices[0].message?.content ||
+      obj.choices[0].text ||
+      ""
+    );
+  }
+  if (obj.data) return extractChunk(obj.data);
+  return "";
+}
+
+function format422Detail(errBody) {
+  if (!errBody) return "";
+  if (typeof errBody === "string") return errBody;
+  if (Array.isArray(errBody.detail)) {
+    return errBody.detail
+      .map((d) => {
+        const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+        return loc ? `${loc}: ${d.msg}` : d.msg || JSON.stringify(d);
+      })
+      .join("; ");
+  }
+  return errBody.detail ? String(errBody.detail) : JSON.stringify(errBody);
+}
+
 export default function StarkAssistant() {
   const [status, setStatus] = useState("idle"); // idle | listening | thinking | speaking | error
   const [transcript, setTranscript] = useState("");
@@ -170,11 +208,24 @@ export default function StarkAssistant() {
           { message: userText, history: nextHistory },
           { message: userText },
           { prompt: userText, system_prompt: STARK_SYSTEM_PROMPT },
+          { prompt: userText },
           { query: userText },
+          { text: userText },
+          { input: userText },
+          { user_message: userText },
           { messages: nextHistory },
+          {
+            messages: [
+              { role: "system", content: STARK_SYSTEM_PROMPT },
+              ...nextHistory,
+            ],
+          },
+          { message: userText, stream: true },
         ];
 
         let res = null;
+        let last422Summary = "";
+
         for (const payload of payloadCandidates) {
           res = await fetch(`${BACKEND_URL}/api/chat`, {
             method: "POST",
@@ -187,6 +238,7 @@ export default function StarkAssistant() {
 
           try {
             const errBody = await res.clone().json();
+            last422Summary = format422Detail(errBody);
             console.warn(
               "422 schema mismatch for payload:",
               Object.keys(payload),
@@ -195,9 +247,24 @@ export default function StarkAssistant() {
           } catch {}
         }
 
-        if (!res || !res.ok) {
+        if (!res) {
+          throw new Error("Network error reaching STARK backend.");
+        }
+
+        if (res.status === 422) {
           throw new Error(
-            `Server responded with ${res ? res.status : "network error"}`
+            last422Summary
+              ? `Schema 422: ${last422Summary}`
+              : "Server responded with 422"
+          );
+        }
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          throw new Error(
+            `Server responded with ${res.status}${
+              errText ? `: ${errText.slice(0, 140)}` : ""
+            }`
           );
         }
 
@@ -223,12 +290,7 @@ export default function StarkAssistant() {
               if (!payload || payload === "[DONE]") continue;
               try {
                 const parsed = JSON.parse(payload);
-                const chunk =
-                  parsed.delta ||
-                  parsed.content ||
-                  parsed.token ||
-                  parsed.response ||
-                  "";
+                const chunk = extractChunk(parsed);
                 if (chunk) {
                   fullReply += chunk;
                   if (isMountedRef.current) setReply(fullReply);
@@ -240,9 +302,21 @@ export default function StarkAssistant() {
             }
           }
         } else {
-          const data = await res.json();
-          fullReply =
-            data.reply || data.response || data.message || data.content || "";
+          const rawText = await res.text();
+          try {
+            const data = JSON.parse(rawText);
+            fullReply =
+              extractChunk(data) ||
+              data.reply ||
+              data.response ||
+              data.message ||
+              "";
+          } catch {
+            fullReply = rawText;
+          }
+          if (!fullReply.trim()) {
+            console.warn("STARK 200 raw body:", rawText);
+          }
           if (isMountedRef.current) setReply(fullReply);
         }
 

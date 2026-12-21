@@ -36,17 +36,22 @@ function sanitizeForSpeech(text) {
     .trim();
 }
 
-function extractChunk(obj) {
-  if (!obj || typeof obj !== "object") return "";
+function extractText(obj) {
+  if (!obj) return "";
+  if (typeof obj === "string") return obj;
   if (typeof obj.delta === "string") return obj.delta;
   if (typeof obj.content === "string") return obj.content;
   if (typeof obj.token === "string") return obj.token;
+  if (typeof obj.reply === "string") return obj.reply;
   if (typeof obj.response === "string") return obj.response;
   if (typeof obj.text === "string") return obj.text;
   if (typeof obj.answer === "string") return obj.answer;
   if (typeof obj.output === "string") return obj.output;
   if (obj.delta && typeof obj.delta.content === "string") {
     return obj.delta.content;
+  }
+  if (obj.message && typeof obj.message.content === "string") {
+    return obj.message.content;
   }
   if (Array.isArray(obj.choices) && obj.choices[0]) {
     return (
@@ -56,22 +61,22 @@ function extractChunk(obj) {
       ""
     );
   }
-  if (obj.data) return extractChunk(obj.data);
+  if (obj.data) return extractText(obj.data);
   return "";
 }
 
-function format422Detail(errBody) {
-  if (!errBody) return "";
-  if (typeof errBody === "string") return errBody;
-  if (Array.isArray(errBody.detail)) {
-    return errBody.detail
+function formatDetail(detail) {
+  if (!detail) return "";
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail
       .map((d) => {
-        const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
-        return loc ? `${loc}: ${d.msg}` : d.msg || JSON.stringify(d);
+        const path = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+        return path ? `${path}: ${d.msg}` : d.msg || JSON.stringify(d);
       })
-      .join("; ");
+      .join(" | ");
   }
-  return errBody.detail ? String(errBody.detail) : JSON.stringify(errBody);
+  return JSON.stringify(detail);
 }
 
 export default function StarkAssistant() {
@@ -90,12 +95,16 @@ export default function StarkAssistant() {
   const brianVoiceRef = useRef(null);
   const isMountedRef = useRef(true);
   const autoListenRef = useRef(true);
+  const statusRef = useRef("idle");
 
   useEffect(() => {
     autoListenRef.current = autoListenAfterReply;
   }, [autoListenAfterReply]);
 
-  // Load and lock Microsoft Brian Online (Natural) permanently
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
   useEffect(() => {
     const loadVoices = () => {
       const voices = window.speechSynthesis?.getVoices() || [];
@@ -184,14 +193,16 @@ export default function StarkAssistant() {
 
   const sendToBackend = useCallback(
     async (userText) => {
-      if (!userText.trim()) return;
+      const cleanUserText = userText.trim();
+      if (!cleanUserText) return;
+
       setStatus("thinking");
       setErrorMsg("");
       setReply("");
 
       const nextHistory = [
         ...historyRef.current.slice(-MAX_HISTORY_TURNS * 2),
-        { role: "user", content: userText },
+        { role: "user", content: cleanUserText },
       ];
 
       if (abortControllerRef.current) abortControllerRef.current.abort();
@@ -199,77 +210,36 @@ export default function StarkAssistant() {
       abortControllerRef.current = controller;
 
       try {
-        const payloadCandidates = [
-          {
-            message: userText,
+        // Single request matching standard chat APIs; update keys here if /docs differs
+        const res = await fetch(`${BACKEND_URL}/api/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            message: cleanUserText,
             system_prompt: STARK_SYSTEM_PROMPT,
-            history: nextHistory,
-          },
-          { message: userText, history: nextHistory },
-          { message: userText },
-          { prompt: userText, system_prompt: STARK_SYSTEM_PROMPT },
-          { prompt: userText },
-          { query: userText },
-          { text: userText },
-          { input: userText },
-          { user_message: userText },
-          { messages: nextHistory },
-          {
             messages: [
               { role: "system", content: STARK_SYSTEM_PROMPT },
               ...nextHistory,
             ],
-          },
-          { message: userText, stream: true },
-        ];
-
-        let res = null;
-        let last422Summary = "";
-
-        for (const payload of payloadCandidates) {
-          res = await fetch(`${BACKEND_URL}/api/chat`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: controller.signal,
-            body: JSON.stringify(payload),
-          });
-
-          if (res.status !== 422) break;
-
-          try {
-            const errBody = await res.clone().json();
-            last422Summary = format422Detail(errBody);
-            console.warn(
-              "422 schema mismatch for payload:",
-              Object.keys(payload),
-              errBody
-            );
-          } catch {}
-        }
-
-        if (!res) {
-          throw new Error("Network error reaching STARK backend.");
-        }
-
-        if (res.status === 422) {
-          throw new Error(
-            last422Summary
-              ? `Schema 422: ${last422Summary}`
-              : "Server responded with 422"
-          );
-        }
-
-        if (!res.ok) {
-          const errText = await res.text().catch(() => "");
-          throw new Error(
-            `Server responded with ${res.status}${
-              errText ? `: ${errText.slice(0, 140)}` : ""
-            }`
-          );
-        }
+            stream: true,
+          }),
+        });
 
         const contentType = res.headers.get("content-type") || "";
         let fullReply = "";
+
+        if (!res.ok) {
+          const errRaw = await res.text().catch(() => "");
+          let detailMsg = errRaw;
+          try {
+            const parsedErr = JSON.parse(errRaw);
+            detailMsg = formatDetail(parsedErr.detail) || errRaw;
+          } catch {}
+          throw new Error(
+            `HTTP ${res.status}${detailMsg ? ` — ${detailMsg.slice(0, 220)}` : ""}`
+          );
+        }
 
         if (contentType.includes("text/event-stream") && res.body) {
           const reader = res.body.getReader();
@@ -285,12 +255,17 @@ export default function StarkAssistant() {
 
             for (const line of lines) {
               const trimmed = line.trim();
-              if (!trimmed.startsWith("data:")) continue;
-              const payload = trimmed.slice(5).trim();
+              if (!trimmed || trimmed.startsWith("event:") || trimmed.startsWith(":")) {
+                continue;
+              }
+              const payload = trimmed.startsWith("data:")
+                ? trimmed.slice(5).trim()
+                : trimmed;
               if (!payload || payload === "[DONE]") continue;
+
               try {
                 const parsed = JSON.parse(payload);
-                const chunk = extractChunk(parsed);
+                const chunk = extractText(parsed);
                 if (chunk) {
                   fullReply += chunk;
                   if (isMountedRef.current) setReply(fullReply);
@@ -303,25 +278,19 @@ export default function StarkAssistant() {
           }
         } else {
           const rawText = await res.text();
-          try {
-            const data = JSON.parse(rawText);
-            fullReply =
-              extractChunk(data) ||
-              data.reply ||
-              data.response ||
-              data.message ||
-              "";
-          } catch {
-            fullReply = rawText;
-          }
-          if (!fullReply.trim()) {
-            console.warn("STARK 200 raw body:", rawText);
+          if (rawText.trim()) {
+            try {
+              const parsed = JSON.parse(rawText);
+              fullReply = extractText(parsed);
+            } catch {
+              fullReply = rawText.trim();
+            }
           }
           if (isMountedRef.current) setReply(fullReply);
         }
 
         if (!fullReply.trim()) {
-          throw new Error("Empty response from STARK.");
+          throw new Error("Server returned 200 with an empty body.");
         }
 
         historyRef.current = [
@@ -333,10 +302,10 @@ export default function StarkAssistant() {
           speakText(fullReply);
         }
       } catch (err) {
-        if (err.name === "AbortError") return;
+        if (err?.name === "AbortError") return;
         console.error("STARK error:", err);
         if (isMountedRef.current) {
-          setErrorMsg(err.message || "Connection error");
+          setErrorMsg(err?.message || "Connection error");
           setStatus("error");
         }
       }
@@ -387,7 +356,7 @@ export default function StarkAssistant() {
       if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
       if (combined) {
         silenceTimerRef.current = setTimeout(() => {
-          const toSend = finalBufferRef.current.trim() || combined;
+          const toSend = (finalBufferRef.current || combined).trim();
           try {
             recognition.stop();
           } catch {}
@@ -407,7 +376,7 @@ export default function StarkAssistant() {
     recognition.onend = () => {
       if (
         isMountedRef.current &&
-        status === "listening" &&
+        statusRef.current === "listening" &&
         !silenceTimerRef.current
       ) {
         try {
@@ -421,13 +390,12 @@ export default function StarkAssistant() {
     } catch (e) {
       console.warn("Recognition start warning:", e);
     }
-  }, [sendToBackend, status]);
+  }, [sendToBackend]);
 
   useEffect(() => {
     startListeningRef.current = startListening;
   }, [startListening]);
 
-  // Auto-start listening on mount
   useEffect(() => {
     const timer = setTimeout(() => {
       if (isMountedRef.current && autoListenRef.current) {
@@ -478,27 +446,14 @@ export default function StarkAssistant() {
           0%, 100% { transform: translate(4%, -22%) scale(1.1); }
           50% { transform: translate(-10%, 16%) scale(0.92); }
         }
-        .stark-orb-active-a {
-          animation: starkBlobA 3.8s ease-in-out infinite;
-        }
-        .stark-orb-active-b {
-          animation: starkBlobB 4.4s ease-in-out infinite;
-        }
-        .stark-orb-active-c {
-          animation: starkBlobC 3.2s ease-in-out infinite;
-        }
-        .stark-orb-idle-a {
-          animation: starkBlobA 11s ease-in-out infinite;
-        }
-        .stark-orb-idle-b {
-          animation: starkBlobB 13s ease-in-out infinite;
-        }
-        .stark-orb-idle-c {
-          animation: starkBlobC 10s ease-in-out infinite;
-        }
+        .stark-orb-active-a { animation: starkBlobA 3.8s ease-in-out infinite; }
+        .stark-orb-active-b { animation: starkBlobB 4.4s ease-in-out infinite; }
+        .stark-orb-active-c { animation: starkBlobC 3.2s ease-in-out infinite; }
+        .stark-orb-idle-a { animation: starkBlobA 11s ease-in-out infinite; }
+        .stark-orb-idle-b { animation: starkBlobB 13s ease-in-out infinite; }
+        .stark-orb-idle-c { animation: starkBlobC 10s ease-in-out infinite; }
       `}</style>
 
-      {/* Top minimal header (no voice name) */}
       <div className="flex items-center gap-3">
         <div className="flex items-center gap-2 text-2xl font-semibold tracking-tight text-white">
           <Sparkles className="w-5 h-5 text-zinc-200" strokeWidth={1.75} />
@@ -514,7 +469,6 @@ export default function StarkAssistant() {
         </div>
       </div>
 
-      {/* Center pure seamless circular orb (no mic icon) */}
       <div className="flex flex-col items-center justify-center my-8">
         <button
           type="button"
@@ -535,7 +489,6 @@ export default function StarkAssistant() {
               : "scale(1)",
           }}
         >
-          {/* Soft ambient halo behind the circle */}
           <div
             className="absolute -inset-6 rounded-full pointer-events-none transition-opacity duration-500 blur-3xl"
             style={{
@@ -545,7 +498,6 @@ export default function StarkAssistant() {
             }}
           />
 
-          {/* Pure clipped circular liquid gradient canvas */}
           <div
             className="relative w-full h-full rounded-full overflow-hidden"
             style={{
@@ -553,7 +505,6 @@ export default function StarkAssistant() {
                 "linear-gradient(135deg, #f472b6 0%, #c084fc 38%, #67e8f9 72%, #f8fafc 100%)",
             }}
           >
-            {/* Moving seamless color blob 1 (Pink / Magenta) */}
             <div
               className={`absolute -inset-1/3 rounded-full blur-2xl opacity-90 ${
                 isSpeaking || isThinking ? "stark-orb-active-a" : "stark-orb-idle-a"
@@ -563,8 +514,6 @@ export default function StarkAssistant() {
                   "radial-gradient(circle at center, #ec4899 0%, #f472b6 40%, transparent 72%)",
               }}
             />
-
-            {/* Moving seamless color blob 2 (Cyan / Sky) */}
             <div
               className={`absolute -inset-1/3 rounded-full blur-2xl opacity-90 ${
                 isSpeaking || isThinking ? "stark-orb-active-b" : "stark-orb-idle-b"
@@ -574,8 +523,6 @@ export default function StarkAssistant() {
                   "radial-gradient(circle at center, #38bdf8 0%, #67e8f9 42%, transparent 74%)",
               }}
             />
-
-            {/* Moving seamless color blob 3 (Warm White / Lavender glow) */}
             <div
               className={`absolute -inset-1/3 rounded-full blur-2xl opacity-85 ${
                 isSpeaking || isThinking ? "stark-orb-active-c" : "stark-orb-idle-c"
@@ -588,7 +535,6 @@ export default function StarkAssistant() {
           </div>
         </button>
 
-        {/* Borderless Transcript Display (no outer box) */}
         <div className="mt-14 w-full max-w-xl space-y-6 px-2">
           {transcript && (
             <div className="flex items-start gap-3">
@@ -621,12 +567,13 @@ export default function StarkAssistant() {
           )}
 
           {errorMsg && (
-            <p className="text-center text-xs text-rose-400">{errorMsg}</p>
+            <p className="text-center text-xs text-rose-400 break-words">
+              {errorMsg}
+            </p>
           )}
         </div>
       </div>
 
-      {/* Bottom minimal controls (no Mute button) */}
       <div className="flex items-center justify-center gap-3">
         <button
           type="button"

@@ -1,14 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
-import {
-  Mic,
-  MicOff,
-  Volume2,
-  VolumeX,
-  Square,
-  Radio,
-  Sparkles,
-  RefreshCw,
-} from "lucide-react";
+import { Mic, MicOff, Volume2, VolumeX, Square, Radio, Sparkles } from "lucide-react";
 
 const BACKEND_URL = (
   import.meta.env.VITE_BACKEND_URL ||
@@ -23,32 +14,19 @@ Never use markdown symbols like *, #, dashes, emojis, or bullet lists in spoken 
 
 const SILENCE_DELAY_MS = 3000;
 
-function scoreVoice(voice) {
-  const name = (voice.name || "").toLowerCase();
-  const lang = (voice.lang || "").toLowerCase();
-  let score = 0;
+function pickPermanentBrianVoice(voices) {
+  if (!voices || !voices.length) return null;
 
-  if (lang.startsWith("en-gb") || lang.startsWith("en-us")) score += 20;
-  else if (lang.startsWith("en")) score += 10;
+  const byName = (pattern) => voices.find((v) => pattern.test(v.name || ""));
 
-  if (name.includes("natural") || name.includes("neural")) score += 65;
-  if (name.includes("online")) score += 35;
-  if (name.includes("google")) score += 30;
-  if (name.includes("premium") || name.includes("enhanced")) score += 25;
-
-  if (
-    /ryan|thomas|oliver|arthur|daniel|guy|christopher|andrew|brian|google uk english male/i.test(
-      name
-    )
-  ) {
-    score += 25;
-  }
-
-  if (/espeak|festival|david|zira|zarvox|trinoids|whisper/i.test(name)) {
-    score -= 50;
-  }
-
-  return score;
+  return (
+    byName(/microsoft brian online \(natural\)/i) ||
+    byName(/microsoft brian multilingual online \(natural\)/i) ||
+    byName(/brian.*natural/i) ||
+    byName(/natural.*en-us/i) ||
+    voices.find((v) => (v.lang || "").toLowerCase().startsWith("en")) ||
+    voices[0]
+  );
 }
 
 function sanitizeForSpeech(text) {
@@ -66,8 +44,6 @@ export default function StarkAssistant() {
   const [errorMsg, setErrorMsg] = useState("");
   const [muted, setMuted] = useState(false);
   const [autoListenAfterReply, setAutoListenAfterReply] = useState(true);
-  const [voices, setVoices] = useState([]);
-  const [selectedVoiceURI, setSelectedVoiceURI] = useState("");
 
   const recognitionRef = useRef(null);
   const startListeningRef = useRef(() => {});
@@ -83,8 +59,7 @@ export default function StarkAssistant() {
   const statusRef = useRef("idle");
   const mutedRef = useRef(false);
   const autoListenRef = useRef(true);
-  const voicesRef = useRef([]);
-  const selectedVoiceURIRef = useRef("");
+  const brianVoiceRef = useRef(null);
   const isListeningRef = useRef(false);
 
   useEffect(() => {
@@ -102,33 +77,21 @@ export default function StarkAssistant() {
     autoListenRef.current = autoListenAfterReply;
   }, [autoListenAfterReply]);
 
-  useEffect(() => {
-    selectedVoiceURIRef.current = selectedVoiceURI;
-  }, [selectedVoiceURI]);
-
-  const loadVoices = useCallback(() => {
+  const loadBrianVoice = useCallback(() => {
     if (!("speechSynthesis" in window)) return;
     const list = window.speechSynthesis.getVoices() || [];
     if (!list.length) return;
-
-    const sorted = [...list].sort((a, b) => scoreVoice(b) - scoreVoice(a));
-    voicesRef.current = sorted;
-    setVoices(sorted);
-
-    setSelectedVoiceURI((prev) => {
-      if (prev && sorted.some((v) => v.voiceURI === prev)) return prev;
-      return sorted[0]?.voiceURI || "";
-    });
+    brianVoiceRef.current = pickPermanentBrianVoice(list);
   }, []);
 
   useEffect(() => {
-    loadVoices();
+    loadBrianVoice();
     if (!("speechSynthesis" in window)) return;
-    window.speechSynthesis.onvoiceschanged = loadVoices;
+    window.speechSynthesis.onvoiceschanged = loadBrianVoice;
     return () => {
       window.speechSynthesis.onvoiceschanged = null;
     };
-  }, [loadVoices]);
+  }, [loadBrianVoice]);
 
   const clearTimers = useCallback(() => {
     if (silenceTimerRef.current) {
@@ -193,16 +156,17 @@ export default function StarkAssistant() {
         return;
       }
 
-      const utterance = new SpeechSynthesisUtterance(clean);
-      utterance.rate = 1.0; // Smoother cadence without harsh clipping
-      utterance.pitch = 0.92;
-      utterance.volume = 0.95;
+      if (!brianVoiceRef.current) {
+        loadBrianVoice();
+      }
 
-      const list = voicesRef.current;
-      const chosen =
-        list.find((v) => v.voiceURI === selectedVoiceURIRef.current) ||
-        list[0];
-      if (chosen) utterance.voice = chosen;
+      const utterance = new SpeechSynthesisUtterance(clean);
+      utterance.rate = 1.0;
+      utterance.pitch = 0.96;
+      utterance.volume = 0.95;
+      if (brianVoiceRef.current) {
+        utterance.voice = brianVoiceRef.current;
+      }
 
       utterance.onstart = () => {
         if (sessionId === speechSessionRef.current) {
@@ -227,7 +191,7 @@ export default function StarkAssistant() {
 
       window.speechSynthesis.speak(utterance);
     },
-    [scheduleAutoListen]
+    [loadBrianVoice, scheduleAutoListen]
   );
 
   const sendToStark = useCallback(
@@ -358,7 +322,6 @@ export default function StarkAssistant() {
             { role: "assistant", content: fullReply.trim() },
           ].slice(-10);
 
-          // Watchdog in case browser drops utterance.onend
           let checks = 0;
           watchdogRef.current = setInterval(() => {
             checks += 1;
@@ -511,12 +474,6 @@ export default function StarkAssistant() {
     }
   };
 
-  const previewVoice = () => {
-    stopSpeech();
-    streamDoneRef.current = false;
-    speakChunk("Systems online. How are we doing today?", speechSessionRef.current, false);
-  };
-
   useEffect(() => {
     return () => {
       clearTimers();
@@ -543,7 +500,7 @@ export default function StarkAssistant() {
             <span>STARK – Voice Assistant</span>
           </div>
           <p className="mt-1 text-sm text-zinc-400">
-            Auto-resumes listening after each reply with a 3-second silence break.
+            Voice: Microsoft Brian Online (Natural) · Auto-resumes after reply.
           </p>
         </div>
 
@@ -617,33 +574,6 @@ export default function StarkAssistant() {
               <Volume2 className="h-3.5 w-3.5" />
             )}
             {muted ? "Unmute voice" : "Mute voice"}
-          </button>
-        </div>
-
-        <div className="mt-3 flex w-full max-w-md items-center gap-2">
-          <select
-            value={selectedVoiceURI}
-            onChange={(e) => setSelectedVoiceURI(e.target.value)}
-            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 focus:border-zinc-600 focus:outline-none"
-            aria-label="Choose STARK voice"
-          >
-            {voices.length === 0 ? (
-              <option value="">Default system voice</option>
-            ) : (
-              voices.map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>
-                  {v.name} ({v.lang})
-                </option>
-              ))
-            )}
-          </select>
-          <button
-            type="button"
-            onClick={previewVoice}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Test
           </button>
         </div>
       </div>

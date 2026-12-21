@@ -4,6 +4,7 @@ import TopBar from './components/TopBar';
 import ChatArea from './components/ChatArea';
 import SettingsModal from './components/SettingsModal';
 import FounderPage from './components/FounderPage';
+import StarkAssistant from './components/StarkAssistant';
 import { useChat } from './hooks/useChat';
 import { useTheme } from './hooks/useTheme';
 import { useLocalStorage } from './hooks/useLocalStorage';
@@ -79,11 +80,24 @@ export default function App() {
 
   // Browser tab title follows the open conversation.
   useEffect(() => {
+    if (activePage === 'stark') {
+      document.title = 'STARK · Nith AI';
+      return;
+    }
+    if (activePage === 'founder') {
+      document.title = 'About us · Nith AI';
+      return;
+    }
     document.title = activeConversation ? `${activeConversation.title} · Nith AI` : 'Nith AI';
-  }, [activeConversation]);
+  }, [activeConversation, activePage]);
 
   const openFounder = useCallback(() => {
     setActivePage('founder');
+    setDrawerOpen(false);
+  }, []);
+
+  const openStark = useCallback(() => {
+    setActivePage('stark');
     setDrawerOpen(false);
   }, []);
 
@@ -106,6 +120,7 @@ export default function App() {
         searchTick={searchTick}
         activePage={activePage}
         onOpenFounder={openFounder}
+        onOpenStark={openStark}
         onSelect={handleSelect}
         onNew={handleNew}
         onRename={chat.renameChat}
@@ -129,6 +144,12 @@ export default function App() {
         />
         {activePage === 'founder' ? (
           <FounderPage onBack={() => setActivePage('chat')} />
+        ) : activePage === 'stark' ? (
+          <div className="flex-1 overflow-y-auto p-4 md:p-8">
+            <div className="mx-auto w-full max-w-3xl">
+              <StarkAssistant />
+            </div>
+          </div>
         ) : (
           <ChatArea
             conversation={activeConversation}

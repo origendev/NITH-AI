@@ -5,6 +5,7 @@ import {
   PanelLeftOpen,
   Search,
   Settings,
+  Sparkles,
   SquarePen,
   Sun,
   UserRound,
@@ -51,6 +52,7 @@ export default function Sidebar({
   searchTick,
   activePage,
   onOpenFounder,
+  onOpenStark,
   onSelect,
   onNew,
   onRename,
@@ -164,6 +166,18 @@ export default function Sidebar({
           >
             <UserRound size={18} className="shrink-0" />
             {!compact && <span className="flex-1 truncate text-left">About us</span>}
+          </button>
+          <button
+            type="button"
+            onClick={onOpenStark}
+            aria-label="STARK"
+            title={compact ? 'STARK' : undefined}
+            className={`group flex h-10 items-center rounded-lg text-sm hover:bg-fg/10 ${
+              compact ? 'w-10 justify-center' : 'w-full gap-3 px-3'
+            } ${activePage === 'stark' ? 'bg-fg/10' : ''}`}
+          >
+            <Sparkles size={18} className="shrink-0" />
+            {!compact && <span className="flex-1 truncate text-left">STARK</span>}
           </button>
           <NavButton
             icon={SquarePen}

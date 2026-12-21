@@ -161,19 +161,44 @@ export default function StarkAssistant() {
       abortControllerRef.current = controller;
 
       try {
-        const res = await fetch(`${BACKEND_URL}/api/chat`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
+        const payloadCandidates = [
+          {
             message: userText,
             system_prompt: STARK_SYSTEM_PROMPT,
             history: nextHistory,
-          }),
-        });
+          },
+          { message: userText, history: nextHistory },
+          { message: userText },
+          { prompt: userText, system_prompt: STARK_SYSTEM_PROMPT },
+          { query: userText },
+          { messages: nextHistory },
+        ];
 
-        if (!res.ok) {
-          throw new Error(`Server responded with ${res.status}`);
+        let res = null;
+        for (const payload of payloadCandidates) {
+          res = await fetch(`${BACKEND_URL}/api/chat`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify(payload),
+          });
+
+          if (res.status !== 422) break;
+
+          try {
+            const errBody = await res.clone().json();
+            console.warn(
+              "422 schema mismatch for payload:",
+              Object.keys(payload),
+              errBody
+            );
+          } catch {}
+        }
+
+        if (!res || !res.ok) {
+          throw new Error(
+            `Server responded with ${res ? res.status : "network error"}`
+          );
         }
 
         const contentType = res.headers.get("content-type") || "";
@@ -365,11 +390,6 @@ export default function StarkAssistant() {
   return (
     <div className="relative flex flex-col items-center justify-between w-full min-h-[calc(100vh-3.5rem)] px-6 py-10 text-zinc-100 select-none">
       <style>{`
-        @keyframes starkOrbRotate {
-          0% { transform: rotate(0deg) scale(1); }
-          50% { transform: rotate(180deg) scale(1.06); }
-          100% { transform: rotate(360deg) scale(1); }
-        }
         @keyframes starkBlobA {
           0%, 100% { transform: translate(-18%, -12%) scale(1); }
           33% { transform: translate(22%, -8%) scale(1.18); }
@@ -434,7 +454,11 @@ export default function StarkAssistant() {
           aria-label="Toggle STARK voice assistant"
           className="relative w-52 h-52 sm:w-60 sm:h-60 rounded-full focus:outline-none cursor-pointer transition-transform duration-500 ease-out"
           style={{
-            transform: isSpeaking ? "scale(1.06)" : isListening ? "scale(1.02)" : "scale(1)",
+            transform: isSpeaking
+              ? "scale(1.06)"
+              : isListening
+              ? "scale(1.02)"
+              : "scale(1)",
           }}
         >
           {/* Soft ambient halo behind the circle */}
@@ -494,7 +518,10 @@ export default function StarkAssistant() {
         <div className="mt-14 w-full max-w-xl space-y-6 px-2">
           {transcript && (
             <div className="flex items-start gap-3">
-              <User className="w-5 h-5 mt-0.5 text-zinc-400 shrink-0" strokeWidth={1.6} />
+              <User
+                className="w-5 h-5 mt-0.5 text-zinc-400 shrink-0"
+                strokeWidth={1.6}
+              />
               <div>
                 <p className="text-xs font-medium text-zinc-400 mb-1">You</p>
                 <p className="text-sm sm:text-base text-zinc-200 leading-relaxed">
@@ -506,7 +533,10 @@ export default function StarkAssistant() {
 
           {reply && (
             <div className="flex items-start gap-3">
-              <Sparkles className="w-5 h-5 mt-0.5 text-zinc-300 shrink-0" strokeWidth={1.6} />
+              <Sparkles
+                className="w-5 h-5 mt-0.5 text-zinc-300 shrink-0"
+                strokeWidth={1.6}
+              />
               <div>
                 <p className="text-xs font-medium text-zinc-400 mb-1">STARK</p>
                 <p className="text-sm sm:text-base text-zinc-100 leading-relaxed">

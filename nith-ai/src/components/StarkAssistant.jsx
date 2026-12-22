@@ -223,6 +223,7 @@ export default function StarkAssistant() {
               ...nextHistory,
             ],
             stream: true,
+            mode: "voice",
           }),
         });
 

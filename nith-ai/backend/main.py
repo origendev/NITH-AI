@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import time
 import httpx
 
 from contextlib import asynccontextmanager
@@ -50,7 +51,18 @@ load_dotenv()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 log = logging.getLogger("nithai")
 
-NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
+# One or more NVIDIA keys. Extra keys (NVIDIA_API_KEY_2, _3) give extra rate-limit headroom:
+# every model is also tried on the other key(s), so a 429 on one key falls through instantly.
+NVIDIA_API_KEYS = [
+    key.strip()
+    for key in (
+        os.getenv("NVIDIA_API_KEY", ""),
+        os.getenv("NVIDIA_API_KEY_2", ""),
+        os.getenv("NVIDIA_API_KEY_3", ""),
+    )
+    if key.strip()
+]
+NVIDIA_API_KEY = NVIDIA_API_KEYS[0] if NVIDIA_API_KEYS else ""
 
 NVIDIA_BASE_URL = os.getenv(
     "NVIDIA_BASE_URL",
@@ -58,6 +70,7 @@ NVIDIA_BASE_URL = os.getenv(
 ).rstrip("/")
 
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "4096"))
+VOICE_MAX_TOKENS = int(os.getenv("VOICE_MAX_TOKENS", "220"))
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.6"))
 
 # Small models can summarise search results poorly, so grounded answers use at least this tier.
@@ -74,7 +87,7 @@ async def light_completion(
     Tries up to two light models; never raises, never changes model health state.
     """
     headers = {
-        "Authorization": f"Bearer {NVIDIA_API_KEY}",
+        "Authorization": f"Bearer {NVIDIA_API_KEYS[-1] if NVIDIA_API_KEYS else NVIDIA_API_KEY}",
         "Accept": "application/json",
         "Content-Type": "application/json",
     }
@@ -358,7 +371,19 @@ ALLOWED_ORIGINS = [
 # HTTP CLIENT + SEARCH SERVICE LIFECYCLE
 # ==================================================
 
-FIRST_BYTE_TIMEOUT = float(os.getenv("FIRST_BYTE_TIMEOUT", "25"))
+# Speed settings. A model that has not answered after HEDGE_DELAY seconds is NOT abandoned:
+# the next model is started in parallel and whichever answers first wins (the loser is cancelled).
+FIRST_BYTE_TIMEOUT = float(os.getenv("FIRST_BYTE_TIMEOUT", "25"))   # give up on one attempt
+HEDGE_DELAY = float(os.getenv("HEDGE_DELAY", "4"))                  # start a backup after this
+VOICE_HEDGE_DELAY = float(os.getenv("VOICE_HEDGE_DELAY", "2"))
+HEDGE_MAX_PARALLEL = max(1, int(os.getenv("HEDGE_MAX_PARALLEL", "3")))
+
+try:
+    NVIDIA_EXTRA_BODY = json.loads(os.getenv("NVIDIA_EXTRA_BODY", "") or "{}")
+    if not isinstance(NVIDIA_EXTRA_BODY, dict):
+        NVIDIA_EXTRA_BODY = {}
+except ValueError:
+    NVIDIA_EXTRA_BODY = {}
 
 
 @asynccontextmanager
@@ -424,6 +449,8 @@ class ChatRequest(BaseModel):
     model: str | None = None
     messages: List[Message] = Field(min_length=1)
     stream: bool = True
+    # "voice" = Stark: tiny fast replies, no LLM planner, no markdown sources footer.
+    mode: Literal["chat", "voice"] = "chat"
 
 
 # ==================================================
@@ -454,6 +481,7 @@ async def health_check():
     return {
         "status": "ok",
         "key_configured": bool(NVIDIA_API_KEY),
+        "api_keys": len(NVIDIA_API_KEYS),
         "web_search_enabled": ws.WEB_SEARCH_ENABLED,
         "web_search_provider": "searxng" if ws.WEB_SEARCH_ENABLED else None,
         "web_search_url_configured": bool(ws.SEARXNG_URL),
@@ -515,7 +543,7 @@ async def models_status():
                 {
                     "id": model.id,
                     "priority": model.priority,
-                    "available": model_health.available(model.id)
+                    "available": any(model_health.available(f"{model.id}#{k}") for k in range(max(1, len(NVIDIA_API_KEYS))))
                 }
                 for model in models
             ]
@@ -526,11 +554,126 @@ async def models_status():
             {
                 "id": model.id,
                 "priority": model.priority,
-                "available": model_health.available(model.id)
+                "available": any(model_health.available(f"{model.id}#{k}") for k in range(max(1, len(NVIDIA_API_KEYS))))
             }
             for model in reserve
         ]
     }
+
+
+# ==================================================
+# FAST MODEL RACING (hedged requests)
+# ==================================================
+
+async def open_stream(client: httpx.AsyncClient, candidates: list, build_payload, hedge_delay: float):
+    """Open a streaming completion as fast as possible.
+
+    candidates: ordered list of (Model, key_index). The first is started immediately.
+    If it has not answered after `hedge_delay` seconds (or fails), the next candidate is
+    started IN PARALLEL; the first one to return HTTP 200 wins and the others are cancelled.
+    Returns (response|None, model_id|None, last_status, last_detail).
+    """
+    queue = list(candidates)
+    pending: dict = {}
+    winner = None
+    winner_model = None
+    last_status = 503
+    last_detail = "All configured models are temporarily unavailable."
+
+    def cooldown_id(model, key_index):
+        return f"{model.id}#{key_index}"
+
+    async def attempt(model, key_index):
+        request = client.build_request(
+            "POST",
+            f"{NVIDIA_BASE_URL}/chat/completions",
+            json=build_payload(model),
+            headers={
+                "Authorization": f"Bearer {NVIDIA_API_KEYS[key_index]}",
+                "Accept": "text/event-stream",
+                "Content-Type": "application/json",
+            },
+        )
+        return await asyncio.wait_for(
+            client.send(request, stream=True), timeout=FIRST_BYTE_TIMEOUT
+        )
+
+    def launch():
+        model, key_index = queue.pop(0)
+        task = asyncio.create_task(attempt(model, key_index))
+        pending[task] = (model, key_index)
+
+    try:
+        launch()
+        while pending and winner is None:
+            can_hedge = bool(queue) and len(pending) < HEDGE_MAX_PARALLEL
+            done, _ = await asyncio.wait(
+                list(pending),
+                timeout=hedge_delay if can_hedge else None,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if not done:
+                launch()      # slow, not failed: start a backup in parallel
+                continue
+
+            failed = False
+            fatal = False
+
+            for task in done:
+                model, key_index = pending.pop(task)
+
+                try:
+                    response = task.result()
+                except asyncio.TimeoutError:
+                    model_health.mark_unhealthy(cooldown_id(model, key_index), 60)
+                    last_status, last_detail = 504, f"{model.id} did not respond in time."
+                    failed = True
+                    continue
+                except httpx.HTTPError as exc:
+                    model_health.mark_unhealthy(cooldown_id(model, key_index), 30)
+                    last_status = 502
+                    last_detail = f"Connection error with {model.id}: {exc.__class__.__name__}"
+                    failed = True
+                    continue
+
+                if response.status_code == 200:
+                    if winner is None:
+                        winner, winner_model = response, model
+                        model_health.mark_healthy(cooldown_id(model, key_index))
+                    else:
+                        await response.aclose()
+                    continue
+
+                status_code = response.status_code
+                body = (await response.aread()).decode("utf-8", "ignore")
+                await response.aclose()
+                last_status = status_code
+                last_detail = body[:500] or "NVIDIA API request failed."
+                failed = True
+
+                if status_code in (401, 403):
+                    fatal = True
+                elif transient_status(status_code) or status_code in (400, 404, 422):
+                    model_health.mark_unhealthy(
+                        cooldown_id(model, key_index), 45 if status_code == 429 else 30
+                    )
+
+            if winner is not None:
+                break
+            if fatal:
+                queue.clear()
+            if queue and (failed or not pending):
+                launch()
+    finally:
+        for task in pending:
+            task.cancel()
+        leftovers = await asyncio.gather(*pending, return_exceptions=True) if pending else []
+        for item in leftovers:
+            if isinstance(item, httpx.Response):
+                await item.aclose()
+
+    return winner, (winner_model.id if winner_model else None), last_status, last_detail
 
 
 # ==================================================
@@ -585,10 +728,13 @@ async def chat(req: ChatRequest):
     # Search problems must never break chat, so every step is guarded.
     # --------------------------------------------------
 
+    voice = req.mode == "voice"
+
     try:
         plan = await ws.plan_search(
             conversation,
-            llm=partial(light_completion, client),
+            # Voice skips the extra planner model call (saves seconds); keyword rules still apply.
+            llm=None if voice else partial(light_completion, client),
             now=now,
         )
     except Exception:
@@ -619,7 +765,7 @@ async def chat(req: ChatRequest):
     # TASK CLASSIFICATION
     # --------------------------------------------------
 
-    tier = classify_task(messages)
+    tier = "light" if voice else classify_task(messages)
 
     if outcome.ok and LEVELS.index(tier) < LEVELS.index(SEARCH_MIN_TIER):
         tier = SEARCH_MIN_TIER
@@ -638,115 +784,47 @@ async def chat(req: ChatRequest):
         )
 
     # --------------------------------------------------
-    # NVIDIA API HEADERS
+    # FAST MODEL RACING
+    # Candidates = every model of the chain on every configured key (key 2 is a free backup
+    # for rate limits). Every candidate receives the same `messages`.
     # --------------------------------------------------
 
-    headers = {
-        "Authorization": f"Bearer {NVIDIA_API_KEY}",
-        "Accept": "text/event-stream",
-        "Content-Type": "application/json"
-    }
+    candidates = [
+        (model, key_index)
+        for model in chain
+        for key_index in range(len(NVIDIA_API_KEYS))
+    ]
+    ready = [
+        (model, key_index)
+        for model, key_index in candidates
+        if model_health.available(f"{model.id}#{key_index}")
+    ]
+    candidates = ready or candidates[:2]
 
-    upstream = None
-    selected_model = None
+    max_tokens = VOICE_MAX_TOKENS if voice else MAX_TOKENS
 
-    last_status = 503
-    last_detail = "All configured models are temporarily unavailable."
-
-    # ==================================================
-    # AUTOMATIC MODEL FAILOVER
-    # Every candidate model receives the same `messages`, i.e. the full conversation
-    # plus the search results / search-status notice.
-    # ==================================================
-
-    for model in chain:
-
+    def build_payload(model):
         payload = {
             "model": model.id,
             "messages": messages,
             "stream": True,
-            "max_tokens": MAX_TOKENS,
-            "temperature": TEMPERATURE
+            "max_tokens": max_tokens,
+            "temperature": TEMPERATURE,
         }
+        payload.update(NVIDIA_EXTRA_BODY)
+        return payload
 
-        try:
-
-            request = client.build_request(
-                "POST",
-                f"{NVIDIA_BASE_URL}/chat/completions",
-                json=payload,
-                headers=headers
-            )
-
-            # A model that does not answer quickly is skipped so the next one can try.
-            # The last model in the chain gets a longer wait because nothing is left after it.
-            is_last = model is chain[-1]
-            candidate = await asyncio.wait_for(
-                client.send(request, stream=True),
-                timeout=(90.0 if is_last else FIRST_BYTE_TIMEOUT)
-            )
-
-        except asyncio.TimeoutError:
-
-            model_health.mark_unhealthy(model.id, 60)
-
-            last_status = 504
-            last_detail = f"{model.id} did not respond in time."
-
-            continue
-
-        except httpx.HTTPError as exc:
-
-            model_health.mark_unhealthy(model.id)
-
-            last_status = 502
-            last_detail = (
-                f"Connection error with {model.id}: "
-                f"{exc.__class__.__name__}"
-            )
-
-            continue
-
-        # --------------------------------------------------
-        # SUCCESSFUL MODEL
-        # --------------------------------------------------
-
-        if candidate.status_code == 200:
-
-            upstream = candidate
-            selected_model = model.id
-
-            model_health.mark_healthy(model.id)
-
-            break
-
-        # --------------------------------------------------
-        # FAILED MODEL
-        # --------------------------------------------------
-
-        status_code = candidate.status_code
-
-        body = (
-            await candidate.aread()
-        ).decode("utf-8", "ignore")
-
-        last_status = status_code
-        last_detail = body[:500] or "NVIDIA API request failed."
-
-        await candidate.aclose()
-
-        # Retry another model for temporary or model-specific failures.
-        if transient_status(status_code) or status_code in (400, 404, 422):
-            cooldown = 45 if status_code == 429 else 30
-            model_health.mark_unhealthy(model.id, cooldown)
-            continue
-
-        # Authentication and permission errors should stop failover.
-        if status_code in (401, 403):
-            break
-
-        # Continue to the next configured model for other model-specific errors.
-        continue
+    started = time.monotonic()
+    upstream, selected_model, last_status, last_detail = await open_stream(
+        client,
+        candidates,
+        build_payload,
+        VOICE_HEDGE_DELAY if voice else HEDGE_DELAY,
+    )
+    log.info(
+        "model=%s mode=%s tier=%s first_byte=%.2fs",
+        selected_model, req.mode, tier, time.monotonic() - started,
+    )
 
     # ==================================================
     # ALL MODELS FAILED
@@ -769,6 +847,8 @@ async def chat(req: ChatRequest):
     # ==================================================
 
     def footer_event(answer: str) -> bytes:
+        if voice:
+            return b""   # nothing to read aloud / show for the voice assistant
         footer = ws.build_footer(plan, outcome, answer)
         if not footer:
             return b""

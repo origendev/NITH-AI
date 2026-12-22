@@ -35,6 +35,7 @@ import web_search as ws
 from model_engine import (
     LEVELS,
     classify_task,
+    cloudflare_stream,
     configured_models,
     configured_reserve_models,
     health as model_health,
@@ -815,12 +816,17 @@ async def chat(req: ChatRequest):
         return payload
 
     started = time.monotonic()
-    upstream, selected_model, last_status, last_detail = await open_stream(
-        client,
-        candidates,
-        build_payload,
-        VOICE_HEDGE_DELAY if voice else HEDGE_DELAY,
+    # Cloudflare first; NVIDIA takes over if it fails, is slow or is out of quota.
+    upstream, selected_model = await cloudflare_stream(
+        client, messages, max_tokens, TEMPERATURE, voice
     )
+    if upstream is None:
+        upstream, selected_model, last_status, last_detail = await open_stream(
+            client,
+            candidates,
+            build_payload,
+            VOICE_HEDGE_DELAY if voice else HEDGE_DELAY,
+        )
     log.info(
         "model=%s mode=%s tier=%s first_byte=%.2fs",
         selected_model, req.mode, tier, time.monotonic() - started,
@@ -919,7 +925,7 @@ async def chat(req: ChatRequest):
         except httpx.HTTPError:
 
             yield (
-                b'data: {"error":"Connection to NVIDIA was interrupted."}\n\n'
+                b'data: {"error":"The connection was interrupted. Please try again."}\n\n'
             )
 
         finally:

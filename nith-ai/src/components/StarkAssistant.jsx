@@ -18,7 +18,7 @@ const MAX_HISTORY_TURNS = 10;
 const STARK_CSS = `
 .stark-stage { position: relative; width: min(58vw, 34vh, 270px); aspect-ratio: 1; margin: 4vh 0 3vh; transition: transform .6s ease; }
 .stark-stage > span { position: absolute; inset: 0; border-radius: 50%; pointer-events: none; }
-.stark-orb { overflow: hidden; isolation: isolate; background: linear-gradient(135deg,#6366f1,#22d3ee); animation: stark-breathe 5s ease-in-out infinite; }
+.stark-orb { overflow: hidden; -webkit-clip-path: circle(50%); clip-path: circle(50%); isolation: isolate; background: linear-gradient(135deg,#6366f1,#22d3ee); animation: stark-breathe 5s ease-in-out infinite; }
 .stark-glow { background: conic-gradient(#f472b6,#818cf8,#22d3ee,#f472b6); filter: blur(34px); opacity: .3; transition: opacity .6s; animation: stark-spin 9s linear infinite; }
 .stark-blob { position: absolute; width: 85%; height: 85%; border-radius: 45% 55% 60% 40%; filter: blur(18px); mix-blend-mode: screen; animation: stark-swirl var(--t) linear infinite; transform-origin: 65% 60%; }
 .stark-blob.a { --t: 9s; top: -10%; left: -8%; background: #ec4899; }
@@ -55,7 +55,15 @@ function savedVoice(voices) {
 function pickPermanentBrianVoice(voices) {
   if (!voices || !voices.length) return null;
   const byName = (pattern) => voices.find((v) => pattern.test(v.name || ""));
+  const ua = navigator.userAgent;
+  // Preferred defaults on phones; the Voice menu still overrides them.
+  const phoneVoice = /iPhone|iPad|iPod/.test(ua)
+    ? byName(/^daniel\b/i)
+    : /Android/.test(ua)
+    ? voices.find((v) => /^en[-_]us/i.test(v.lang || ""))
+    : null;
   return (
+    phoneVoice ||
     byName(/microsoft brian online \(natural\)/i) ||
     byName(/microsoft brian multilingual online \(natural\)/i) ||
     byName(/brian.*natural/i) ||
@@ -398,8 +406,19 @@ export default function StarkAssistant() {
       } catch (err) {
         if (err?.name === "AbortError") return;
         console.error("STARK error:", err);
+        // fetch throws TypeError when the connection fails ("Load failed").
+        const offline = err instanceof TypeError;
+        if (offline && attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (controller.signal.aborted) return;
+          return sendToBackend(cleanUserText, 1);
+        }
         if (isMountedRef.current) {
-          setErrorMsg(err?.message || "Connection error");
+          setErrorMsg(
+            offline
+              ? "I couldn’t reach the server. Please try again in a moment."
+              : err?.message || "Connection error"
+          );
           setStatus("error");
         }
       }

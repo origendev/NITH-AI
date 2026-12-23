@@ -15,6 +15,39 @@ Never use markdown symbols like *, #, dashes, emojis, or bullet lists in spoken 
 const SILENCE_DELAY_MS = 3000;
 const MAX_HISTORY_TURNS = 10;
 
+const STARK_CSS = `
+.stark-stage { position: relative; width: min(58vw, 34vh, 270px); aspect-ratio: 1; margin: 6vh 0 5vh; transition: transform .6s ease; }
+.stark-stage > span { position: absolute; inset: 0; border-radius: 50%; pointer-events: none; }
+.stark-orb { overflow: hidden; isolation: isolate; background: linear-gradient(135deg,#6366f1,#22d3ee); animation: stark-breathe 5s ease-in-out infinite; }
+.stark-glow { background: conic-gradient(#f472b6,#818cf8,#22d3ee,#f472b6); filter: blur(34px); opacity: .3; transition: opacity .6s; animation: stark-spin 9s linear infinite; }
+.stark-ring { border: 1.5px solid rgba(125,211,252,.55); opacity: 0; }
+.stark-blob { position: absolute; width: 85%; height: 85%; border-radius: 45% 55% 60% 40%; filter: blur(18px); mix-blend-mode: screen; animation: stark-swirl var(--t) linear infinite; transform-origin: 65% 60%; }
+.stark-blob.a { --t: 9s; top: -10%; left: -8%; background: #ec4899; }
+.stark-blob.b { --t: 12s; bottom: -12%; right: -8%; background: #06b6d4; animation-direction: reverse; }
+.stark-blob.c { --t: 7s; top: 18%; left: 22%; background: #a78bfa; }
+.stark-shine { position: absolute; inset: 0; border-radius: 50%; background: radial-gradient(circle at 35% 28%,rgba(255,255,255,.85),transparent 45%); box-shadow: inset 0 0 30px rgba(255,255,255,.35); }
+
+.stark[data-state="listening"] .stark-ring { animation: stark-ripple 2.4s ease-out infinite; }
+.stark[data-state="listening"] .stark-blob { animation-duration: calc(var(--t) / 2); }
+.stark[data-state="thinking"] .stark-blob { animation-duration: calc(var(--t) / 5); }
+.stark[data-state="thinking"] .stark-orb { animation-duration: 1.4s; }
+.stark[data-state="speaking"] .stark-stage { transform: scale(1.08); }
+.stark[data-state="speaking"] .stark-orb { animation: stark-talk 1.3s ease-in-out infinite; }
+.stark[data-state="speaking"] .stark-blob { animation-duration: calc(var(--t) / 4); }
+.stark[data-state="speaking"] .stark-glow { opacity: .75; animation-duration: 3s; }
+.stark[data-state="speaking"] .stark-ring { animation: stark-ripple 1.8s ease-out infinite; }
+.stark .stark-ring:nth-child(2) { animation-delay: .6s; }
+.stark .stark-ring:nth-child(3) { animation-delay: 1.2s; }
+.stark[data-state="error"] .stark-orb { filter: hue-rotate(140deg) saturate(.8); }
+
+@keyframes stark-spin { to { transform: rotate(360deg); } }
+@keyframes stark-swirl { 0% { transform: rotate(0) scale(1); } 50% { transform: rotate(180deg) scale(1.3); } 100% { transform: rotate(360deg) scale(1); } }
+@keyframes stark-breathe { 50% { transform: scale(1.035); } }
+@keyframes stark-talk { 0%,100% { transform: scale(1); } 18% { transform: scale(1.09,1.05); } 36% { transform: scale(.98,1.01); } 55% { transform: scale(1.06,1.1); } 78% { transform: scale(1.01,.98); } }
+@keyframes stark-ripple { 0% { transform: scale(1); opacity: .7; } 100% { transform: scale(1.55); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .stark-ring { display: none; } }
+`;
+
 function pickPermanentBrianVoice(voices) {
   if (!voices || !voices.length) return null;
   const byName = (pattern) => voices.find((v) => pattern.test(v.name || ""));
@@ -461,173 +494,67 @@ export default function StarkAssistant() {
   const isListening = status === "listening";
   const isThinking = status === "thinking";
 
-  const statusLabel = isSpeaking
-    ? "Speaking"
-    : isListening
-    ? "Listening"
-    : isThinking
-    ? "Thinking"
-    : status === "error"
-    ? "Error"
-    : "Ready";
-
-  const dotColor = isSpeaking
-    ? "bg-sky-400"
-    : isListening
-    ? "bg-emerald-400"
-    : isThinking
-    ? "bg-pink-400"
-    : status === "error"
-    ? "bg-rose-400"
-    : "bg-zinc-400";
+  const statusLabel = {
+    idle: "Tap the orb to talk",
+    listening: "Listening…",
+    thinking: "Thinking…",
+    speaking: "Speaking…",
+    error: "Something went wrong",
+  }[status];
 
   return (
-    <div className="relative flex flex-col items-center justify-between w-full min-h-[calc(100vh-3.5rem)] px-6 py-10 text-zinc-100 select-none">
-      <style>{`
-        @keyframes starkBlobA {
-          0%, 100% { transform: translate(-18%, -12%) scale(1); }
-          33% { transform: translate(22%, -8%) scale(1.18); }
-          66% { transform: translate(6%, 20%) scale(0.95); }
-        }
-        @keyframes starkBlobB {
-          0%, 100% { transform: translate(20%, 14%) scale(1.05); }
-          33% { transform: translate(-14%, 18%) scale(0.95); }
-          66% { transform: translate(-20%, -14%) scale(1.2); }
-        }
-        @keyframes starkBlobC {
-          0%, 100% { transform: translate(4%, -22%) scale(1.1); }
-          50% { transform: translate(-10%, 16%) scale(0.92); }
-        }
-        .stark-orb-active-a { animation: starkBlobA 3.8s ease-in-out infinite; }
-        .stark-orb-active-b { animation: starkBlobB 4.4s ease-in-out infinite; }
-        .stark-orb-active-c { animation: starkBlobC 3.2s ease-in-out infinite; }
-        .stark-orb-idle-a { animation: starkBlobA 11s ease-in-out infinite; }
-        .stark-orb-idle-b { animation: starkBlobB 13s ease-in-out infinite; }
-        .stark-orb-idle-c { animation: starkBlobC 10s ease-in-out infinite; }
-      `}</style>
+    <div
+      data-state={status}
+      className="stark flex flex-col items-center w-full h-[calc(100dvh-3.5rem)] px-5 py-4 text-zinc-100 select-none overflow-hidden"
+    >
+      <style>{STARK_CSS}</style>
 
-      <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2 text-2xl font-semibold tracking-tight text-white">
-          <Sparkles className="w-5 h-5 text-zinc-200" strokeWidth={1.75} />
-          <span>STARK</span>
-        </div>
-        <div className="flex items-center gap-2 px-3 py-1 rounded-full border border-white/10 bg-white/[0.04] text-xs font-medium text-zinc-300">
-          <span
-            className={`w-2 h-2 rounded-full ${dotColor} ${
-              isSpeaking || isListening || isThinking ? "animate-pulse" : ""
-            }`}
-          />
-          <span>{statusLabel}</span>
-        </div>
+      <div className="flex items-center gap-2 text-xl font-semibold tracking-wide">
+        <Sparkles className="w-5 h-5" strokeWidth={1.75} />
+        STARK
       </div>
 
-      <div className="flex flex-col items-center justify-center my-8">
-        <button
-          type="button"
-          onClick={() => {
-            if (isSpeaking || isThinking) {
-              stopAll();
-            } else if (!isListening) {
-              micRetryRef.current = 0;
-              startListening();
-            }
-          }}
-          aria-label="Toggle STARK voice assistant"
-          className="relative w-52 h-52 sm:w-60 sm:h-60 rounded-full focus:outline-none cursor-pointer transition-transform duration-500 ease-out"
-          style={{
-            transform: isSpeaking
-              ? "scale(1.06)"
-              : isListening
-              ? "scale(1.02)"
-              : "scale(1)",
-          }}
-        >
-          <div
-            className="absolute -inset-6 rounded-full pointer-events-none transition-opacity duration-500 blur-3xl"
-            style={{
-              opacity: isSpeaking ? 0.55 : isListening ? 0.35 : 0.25,
-              background:
-                "linear-gradient(125deg, #f472b6 0%, #c4b5fd 40%, #67e8f9 75%, #ffffff 100%)",
-            }}
-          />
+      <button
+        type="button"
+        onClick={() => {
+          if (isSpeaking || isThinking) {
+            stopAll();
+          } else if (!isListening) {
+            micRetryRef.current = 0;
+            startListening();
+          }
+        }}
+        aria-label="Toggle STARK voice assistant"
+        className="stark-stage shrink-0 cursor-pointer rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
+      >
+        <span className="stark-ring" />
+        <span className="stark-ring" />
+        <span className="stark-ring" />
+        <span className="stark-glow" />
+        <span className="stark-orb">
+          <span className="stark-blob a" />
+          <span className="stark-blob b" />
+          <span className="stark-blob c" />
+          <span className="stark-shine" />
+        </span>
+      </button>
 
-          <div
-            className="relative w-full h-full rounded-full overflow-hidden"
-            style={{
-              background:
-                "linear-gradient(135deg, #f472b6 0%, #c084fc 38%, #67e8f9 72%, #f8fafc 100%)",
-            }}
-          >
-            <div
-              className={`absolute -inset-1/3 rounded-full blur-2xl opacity-90 ${
-                isSpeaking || isThinking ? "stark-orb-active-a" : "stark-orb-idle-a"
-              }`}
-              style={{
-                background:
-                  "radial-gradient(circle at center, #ec4899 0%, #f472b6 40%, transparent 72%)",
-              }}
-            />
-            <div
-              className={`absolute -inset-1/3 rounded-full blur-2xl opacity-90 ${
-                isSpeaking || isThinking ? "stark-orb-active-b" : "stark-orb-idle-b"
-              }`}
-              style={{
-                background:
-                  "radial-gradient(circle at center, #38bdf8 0%, #67e8f9 42%, transparent 74%)",
-              }}
-            />
-            <div
-              className={`absolute -inset-1/3 rounded-full blur-2xl opacity-85 ${
-                isSpeaking || isThinking ? "stark-orb-active-c" : "stark-orb-idle-c"
-              }`}
-              style={{
-                background:
-                  "radial-gradient(circle at center, #ffffff 0%, #e9d5ff 38%, transparent 70%)",
-              }}
-            />
-          </div>
-        </button>
+      <p aria-live="polite" className="text-sm text-zinc-400 mb-3">
+        {statusLabel}
+      </p>
 
-        <div className="mt-14 w-full max-w-xl space-y-6 px-2">
-          {transcript && (
-            <div className="flex items-start gap-3">
-              <User
-                className="w-5 h-5 mt-0.5 text-zinc-400 shrink-0"
-                strokeWidth={1.6}
-              />
-              <div>
-                <p className="text-xs font-medium text-zinc-400 mb-1">You</p>
-                <p className="text-sm sm:text-base text-zinc-200 leading-relaxed">
-                  {transcript}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {reply && (
-            <div className="flex items-start gap-3">
-              <Sparkles
-                className="w-5 h-5 mt-0.5 text-zinc-300 shrink-0"
-                strokeWidth={1.6}
-              />
-              <div>
-                <p className="text-xs font-medium text-zinc-400 mb-1">STARK</p>
-                <p className="text-sm sm:text-base text-zinc-100 leading-relaxed">
-                  {reply}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {errorMsg && (
-            <p className="text-center text-xs text-rose-400 break-words">
-              {errorMsg}
-            </p>
-          )}
-        </div>
+      <div className="flex-1 min-h-0 w-full max-w-xl overflow-y-auto space-y-3 text-center">
+        {transcript && (
+          <p className="text-sm text-zinc-400 flex justify-center gap-2">
+            <User className="w-4 h-4 mt-0.5 shrink-0" />
+            {transcript}
+          </p>
+        )}
+        {reply && <p className="text-base sm:text-lg leading-relaxed">{reply}</p>}
+        {errorMsg && <p className="text-xs text-rose-400 break-words">{errorMsg}</p>}
       </div>
 
-      <div className="flex items-center justify-center gap-3">
+      <div className="flex items-center gap-3 pt-3 pb-[env(safe-area-inset-bottom)]">
         <button
           type="button"
           onClick={() => {
@@ -635,23 +562,22 @@ export default function StarkAssistant() {
             setAutoListenAfterReply(next);
             if (next && status === "idle") startListening();
           }}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl border text-sm font-medium transition-colors cursor-pointer ${
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-full border text-sm font-medium transition-colors cursor-pointer ${
             autoListenAfterReply
               ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
-              : "border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-200"
+              : "border-white/10 bg-white/5 text-zinc-400"
           }`}
         >
           <Radio className="w-4 h-4" />
-          <span>Auto-listen: {autoListenAfterReply ? "ON" : "OFF"}</span>
+          Auto-listen: {autoListenAfterReply ? "ON" : "OFF"}
         </button>
-
         <button
           type="button"
           onClick={stopAll}
-          className="flex items-center gap-2 px-4 py-2 rounded-xl border border-white/10 bg-white/[0.03] text-sm font-medium text-zinc-200 hover:bg-white/[0.08] transition-colors cursor-pointer"
+          className="flex items-center gap-2 px-4 py-2.5 rounded-full border border-white/10 bg-white/5 hover:bg-white/10 text-sm font-medium transition-colors cursor-pointer"
         >
           <Square className="w-3.5 h-3.5" />
-          <span>Stop</span>
+          Stop
         </button>
       </div>
     </div>

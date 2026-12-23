@@ -16,18 +16,16 @@ const SILENCE_DELAY_MS = 3000;
 const MAX_HISTORY_TURNS = 10;
 
 const STARK_CSS = `
-.stark-stage { position: relative; width: min(58vw, 34vh, 270px); aspect-ratio: 1; margin: 6vh 0 5vh; transition: transform .6s ease; }
+.stark-stage { position: relative; width: min(58vw, 34vh, 270px); aspect-ratio: 1; margin: 4vh 0 3vh; transition: transform .6s ease; }
 .stark-stage > span { position: absolute; inset: 0; border-radius: 50%; pointer-events: none; }
 .stark-orb { overflow: hidden; isolation: isolate; background: linear-gradient(135deg,#6366f1,#22d3ee); animation: stark-breathe 5s ease-in-out infinite; }
 .stark-glow { background: conic-gradient(#f472b6,#818cf8,#22d3ee,#f472b6); filter: blur(34px); opacity: .3; transition: opacity .6s; animation: stark-spin 9s linear infinite; }
-.stark-ring { border: 1.5px solid rgba(125,211,252,.55); opacity: 0; }
 .stark-blob { position: absolute; width: 85%; height: 85%; border-radius: 45% 55% 60% 40%; filter: blur(18px); mix-blend-mode: screen; animation: stark-swirl var(--t) linear infinite; transform-origin: 65% 60%; }
 .stark-blob.a { --t: 9s; top: -10%; left: -8%; background: #ec4899; }
 .stark-blob.b { --t: 12s; bottom: -12%; right: -8%; background: #06b6d4; animation-direction: reverse; }
 .stark-blob.c { --t: 7s; top: 18%; left: 22%; background: #a78bfa; }
 .stark-shine { position: absolute; inset: 0; border-radius: 50%; background: radial-gradient(circle at 35% 28%,rgba(255,255,255,.85),transparent 45%); box-shadow: inset 0 0 30px rgba(255,255,255,.35); }
 
-.stark[data-state="listening"] .stark-ring { animation: stark-ripple 2.4s ease-out infinite; }
 .stark[data-state="listening"] .stark-blob { animation-duration: calc(var(--t) / 2); }
 .stark[data-state="thinking"] .stark-blob { animation-duration: calc(var(--t) / 5); }
 .stark[data-state="thinking"] .stark-orb { animation-duration: 1.4s; }
@@ -35,18 +33,24 @@ const STARK_CSS = `
 .stark[data-state="speaking"] .stark-orb { animation: stark-talk 1.3s ease-in-out infinite; }
 .stark[data-state="speaking"] .stark-blob { animation-duration: calc(var(--t) / 4); }
 .stark[data-state="speaking"] .stark-glow { opacity: .75; animation-duration: 3s; }
-.stark[data-state="speaking"] .stark-ring { animation: stark-ripple 1.8s ease-out infinite; }
-.stark .stark-ring:nth-child(2) { animation-delay: .6s; }
-.stark .stark-ring:nth-child(3) { animation-delay: 1.2s; }
 .stark[data-state="error"] .stark-orb { filter: hue-rotate(140deg) saturate(.8); }
 
 @keyframes stark-spin { to { transform: rotate(360deg); } }
 @keyframes stark-swirl { 0% { transform: rotate(0) scale(1); } 50% { transform: rotate(180deg) scale(1.3); } 100% { transform: rotate(360deg) scale(1); } }
 @keyframes stark-breathe { 50% { transform: scale(1.035); } }
 @keyframes stark-talk { 0%,100% { transform: scale(1); } 18% { transform: scale(1.09,1.05); } 36% { transform: scale(.98,1.01); } 55% { transform: scale(1.06,1.1); } 78% { transform: scale(1.01,.98); } }
-@keyframes stark-ripple { 0% { transform: scale(1); opacity: .7; } 100% { transform: scale(1.55); opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .stark-ring { display: none; } }
 `;
+
+const VOICE_KEY = "stark-voice";
+
+function savedVoice(voices) {
+  try {
+    const name = localStorage.getItem(VOICE_KEY);
+    return voices.find((v) => v.name === name) || null;
+  } catch {
+    return null;
+  }
+}
 
 function pickPermanentBrianVoice(voices) {
   if (!voices || !voices.length) return null;
@@ -145,6 +149,9 @@ export default function StarkAssistant() {
   const [errorMsg, setErrorMsg] = useState("");
   const [autoListenAfterReply, setAutoListenAfterReply] = useState(true);
 
+  const [voices, setVoices] = useState([]);
+  const [voiceName, setVoiceName] = useState("");
+
   const recognitionRef = useRef(null);
   const startListeningRef = useRef(() => {});
   const silenceTimerRef = useRef(null);
@@ -199,6 +206,8 @@ export default function StarkAssistant() {
     isMountedRef.current = true;
     const loadVoices = () => {
       const voices = window.speechSynthesis?.getVoices() || [];
+      setVoices(voices.filter((v) => /^en/i.test(v.lang)));
+      setVoiceName(savedVoice(voices)?.name || "");
       const chosen = pickPermanentBrianVoice(voices);
       if (chosen) brianVoiceRef.current = chosen;
     };
@@ -250,8 +259,9 @@ export default function StarkAssistant() {
       if (!synth) return finish();
       synth.cancel();
       const pieces = splitForSpeech(sanitizeForSpeech(text));
+      const all = synth.getVoices();
       const voice =
-        pickPermanentBrianVoice(synth.getVoices()) || brianVoiceRef.current;
+        savedVoice(all) || pickPermanentBrianVoice(all) || brianVoiceRef.current;
       setStatus("speaking");
 
       const speakPiece = (index) => {
@@ -490,6 +500,22 @@ export default function StarkAssistant() {
     return () => clearTimeout(timer);
   }, []);
 
+  const chooseVoice = (name) => {
+    setVoiceName(name);
+    try {
+      localStorage.setItem(VOICE_KEY, name);
+    } catch {}
+    stopAll();
+    const sample = new SpeechSynthesisUtterance("Hi, this is STARK.");
+    const all = window.speechSynthesis.getVoices();
+    const voice = savedVoice(all) || pickPermanentBrianVoice(all);
+    if (voice) {
+      sample.voice = voice;
+      sample.lang = voice.lang;
+    }
+    window.speechSynthesis.speak(sample);
+  };
+
   const isSpeaking = status === "speaking";
   const isListening = status === "listening";
   const isThinking = status === "thinking";
@@ -505,7 +531,7 @@ export default function StarkAssistant() {
   return (
     <div
       data-state={status}
-      className="stark flex flex-col items-center w-full h-[calc(100dvh-3.5rem)] px-5 py-4 text-zinc-100 select-none overflow-hidden"
+      className="stark flex flex-col items-center w-full h-[calc(100dvh-5.5rem)] md:h-[calc(100dvh-7.5rem)] px-2 text-zinc-100 select-none overflow-hidden"
     >
       <style>{STARK_CSS}</style>
 
@@ -527,9 +553,6 @@ export default function StarkAssistant() {
         aria-label="Toggle STARK voice assistant"
         className="stark-stage shrink-0 cursor-pointer rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
       >
-        <span className="stark-ring" />
-        <span className="stark-ring" />
-        <span className="stark-ring" />
         <span className="stark-glow" />
         <span className="stark-orb">
           <span className="stark-blob a" />
@@ -553,6 +576,24 @@ export default function StarkAssistant() {
         {reply && <p className="text-base sm:text-lg leading-relaxed">{reply}</p>}
         {errorMsg && <p className="text-xs text-rose-400 break-words">{errorMsg}</p>}
       </div>
+
+      {voices.length > 0 && (
+        <label className="flex items-center gap-2 pt-3 text-xs text-zinc-400">
+          Voice
+          <select
+            value={voiceName}
+            onChange={(e) => chooseVoice(e.target.value)}
+            className="max-w-[70vw] rounded-lg border border-white/10 bg-zinc-800 px-2 py-1.5 text-base sm:text-sm text-zinc-200"
+          >
+            <option value="">Automatic</option>
+            {voices.map((v) => (
+              <option key={v.voiceURI} value={v.name}>
+                {v.name} ({v.lang})
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
 
       <div className="flex items-center gap-3 pt-3 pb-[env(safe-area-inset-bottom)]">
         <button

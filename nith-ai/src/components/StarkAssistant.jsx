@@ -23,6 +23,10 @@ function pickPermanentBrianVoice(voices) {
     byName(/microsoft brian multilingual online \(natural\)/i) ||
     byName(/brian.*natural/i) ||
     byName(/natural.*en-us/i) ||
+    // iPhone has no Brian: use a male English voice it does have.
+    byName(/^(daniel|aaron|arthur)\b/i) ||
+    voices.find((v) => v.default && /^en/i.test(v.lang || "")) ||
+    voices.find((v) => /^samantha/i.test(v.name || "")) ||
     voices.find((v) => (v.lang || "").toLowerCase().startsWith("en")) ||
     voices[0]
   );
@@ -141,6 +145,21 @@ export default function StarkAssistant() {
     try {
       recognition.abort();
     } catch {}
+  }, []);
+
+  // iOS only allows speech after it has been started once from a tap.
+  useEffect(() => {
+    const unlock = () => {
+      const synth = window.speechSynthesis;
+      if (!synth) return;
+      document.removeEventListener("click", unlock, true);
+      if (synth.speaking) return;
+      const silent = new SpeechSynthesisUtterance(" ");
+      silent.volume = 0;
+      synth.speak(silent);
+    };
+    document.addEventListener("click", unlock, true);
+    return () => document.removeEventListener("click", unlock, true);
   }, []);
 
   useEffect(() => {

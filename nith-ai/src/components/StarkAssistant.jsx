@@ -41,38 +41,58 @@ const STARK_CSS = `
 @keyframes stark-talk { 0%,100% { transform: scale(1); } 18% { transform: scale(1.09,1.05); } 36% { transform: scale(.98,1.01); } 55% { transform: scale(1.06,1.1); } 78% { transform: scale(1.01,.98); } }
 `;
 
-const VOICE_KEY = "stark-voice";
-
-function savedVoice(voices) {
-  try {
-    const name = localStorage.getItem(VOICE_KEY);
-    return voices.find((v) => v.name === name) || null;
-  } catch {
-    return null;
-  }
+// STARK's voice is fixed per device (there is no voice menu):
+//   Laptop / desktop : Microsoft Brian Online (Natural) in Edge, Google UK English (en-GB) in Chrome
+//   Android          : English (United States), en_US
+//   iPhone / iPad    : Daniel, English (United Kingdom), en-GB
+function detectDevice() {
+  const ua = navigator.userAgent || "";
+  const iPadOS = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1; // iPad asks for the desktop site
+  if (/iPhone|iPad|iPod/.test(ua) || iPadOS) return "ios";
+  if (/Android/i.test(ua)) return "android";
+  return "desktop";
 }
+
+const isLang = (voice, pattern) => pattern.test(voice.lang || "");
 
 function pickPermanentBrianVoice(voices) {
   if (!voices || !voices.length) return null;
   const byName = (pattern) => voices.find((v) => pattern.test(v.name || ""));
-  const ua = navigator.userAgent;
-  // Preferred defaults on phones; the Voice menu still overrides them.
-  const phoneVoice = /iPhone|iPad|iPod/.test(ua)
-    ? byName(/^daniel\b/i)
-    : /Android/.test(ua)
-    ? voices.find((v) => /^en[-_]us/i.test(v.lang || ""))
-    : null;
+  const device = detectDevice();
+
+  if (device === "ios") {
+    return (
+      voices.find((v) => /^daniel\b/i.test(v.name || "") && isLang(v, /^en[-_]GB$/i)) ||
+      byName(/^daniel\b/i) ||
+      voices.find((v) => isLang(v, /^en[-_]GB$/i)) ||
+      voices.find((v) => isLang(v, /^en/i)) ||
+      voices[0]
+    );
+  }
+
+  if (device === "android") {
+    return (
+      voices.find(
+        (v) => isLang(v, /^en[-_]US$/i) && /english.*united states/i.test(v.name || "")
+      ) ||
+      voices.find((v) => isLang(v, /^en[-_]US$/i)) ||
+      voices.find((v) => isLang(v, /^en/i)) ||
+      voices[0]
+    );
+  }
+
   return (
-    phoneVoice ||
     byName(/microsoft brian online \(natural\)/i) ||
     byName(/microsoft brian multilingual online \(natural\)/i) ||
     byName(/brian.*natural/i) ||
+    byName(/brian/i) ||
+    // Chrome has no Brian: use Google UK English (en-GB).
+    voices.find((v) => /google uk english male/i.test(v.name || "")) ||
+    voices.find((v) => /google uk english/i.test(v.name || "")) ||
+    voices.find((v) => /google/i.test(v.name || "") && isLang(v, /^en[-_]GB$/i)) ||
     byName(/natural.*en-us/i) ||
-    // iPhone has no Brian: use a male English voice it does have.
-    byName(/^(daniel|aaron|arthur)\b/i) ||
-    voices.find((v) => v.default && /^en/i.test(v.lang || "")) ||
-    voices.find((v) => /^samantha/i.test(v.name || "")) ||
-    voices.find((v) => (v.lang || "").toLowerCase().startsWith("en")) ||
+    voices.find((v) => v.default && isLang(v, /^en/i)) ||
+    voices.find((v) => isLang(v, /^en/i)) ||
     voices[0]
   );
 }
@@ -157,9 +177,6 @@ export default function StarkAssistant() {
   const [errorMsg, setErrorMsg] = useState("");
   const [autoListenAfterReply, setAutoListenAfterReply] = useState(true);
 
-  const [voices, setVoices] = useState([]);
-  const [voiceName, setVoiceName] = useState("");
-
   const recognitionRef = useRef(null);
   const startListeningRef = useRef(() => {});
   const silenceTimerRef = useRef(null);
@@ -214,8 +231,6 @@ export default function StarkAssistant() {
     isMountedRef.current = true;
     const loadVoices = () => {
       const voices = window.speechSynthesis?.getVoices() || [];
-      setVoices(voices.filter((v) => /^en/i.test(v.lang)));
-      setVoiceName(savedVoice(voices)?.name || "");
       const chosen = pickPermanentBrianVoice(voices);
       if (chosen) brianVoiceRef.current = chosen;
     };
@@ -268,8 +283,7 @@ export default function StarkAssistant() {
       synth.cancel();
       const pieces = splitForSpeech(sanitizeForSpeech(text));
       const all = synth.getVoices();
-      const voice =
-        savedVoice(all) || pickPermanentBrianVoice(all) || brianVoiceRef.current;
+      const voice = pickPermanentBrianVoice(all) || brianVoiceRef.current;
       setStatus("speaking");
 
       const speakPiece = (index) => {
@@ -519,22 +533,6 @@ export default function StarkAssistant() {
     return () => clearTimeout(timer);
   }, []);
 
-  const chooseVoice = (name) => {
-    setVoiceName(name);
-    try {
-      localStorage.setItem(VOICE_KEY, name);
-    } catch {}
-    stopAll();
-    const sample = new SpeechSynthesisUtterance("Hi, this is STARK.");
-    const all = window.speechSynthesis.getVoices();
-    const voice = savedVoice(all) || pickPermanentBrianVoice(all);
-    if (voice) {
-      sample.voice = voice;
-      sample.lang = voice.lang;
-    }
-    window.speechSynthesis.speak(sample);
-  };
-
   const isSpeaking = status === "speaking";
   const isListening = status === "listening";
   const isThinking = status === "thinking";
@@ -596,24 +594,6 @@ export default function StarkAssistant() {
         {errorMsg && <p className="text-xs text-rose-400 break-words">{errorMsg}</p>}
       </div>
 
-      {voices.length > 0 && (
-        <label className="flex items-center gap-2 pt-3 text-xs text-zinc-400">
-          Voice
-          <select
-            value={voiceName}
-            onChange={(e) => chooseVoice(e.target.value)}
-            className="max-w-[70vw] rounded-lg border border-white/10 bg-zinc-800 px-2 py-1.5 text-base sm:text-sm text-zinc-200"
-          >
-            <option value="">Automatic</option>
-            {voices.map((v) => (
-              <option key={v.voiceURI} value={v.name}>
-                {v.name} ({v.lang})
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-
       <div className="flex items-center gap-3 pt-3 pb-[env(safe-area-inset-bottom)]">
         <button
           type="button"
@@ -640,6 +620,13 @@ export default function StarkAssistant() {
           Stop
         </button>
       </div>
+
+      {detectDevice() === "desktop" && (
+        <p className="pt-2 pb-1 max-w-xs text-center text-[11px] leading-snug text-zinc-500">
+          For STARK&rsquo;s perfect voice, use Microsoft Edge. It works best in Edge and only
+          partly in Chrome.
+        </p>
+      )}
     </div>
   );
 }

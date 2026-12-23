@@ -36,6 +36,28 @@ function sanitizeForSpeech(text) {
     .trim();
 }
 
+// Browsers cut off long utterances, so speak in short pieces.
+function splitForSpeech(text, max = 180) {
+  const pieces = [];
+  let current = "";
+  for (const sentence of text.split(/(?<=[.!?;:])\s+/)) {
+    for (const word of sentence.split(" ")) {
+      if (current && current.length + word.length + 1 > max) {
+        pieces.push(current);
+        current = word;
+      } else {
+        current = current ? `${current} ${word}` : word;
+      }
+    }
+    if (current.length > 60) {
+      pieces.push(current);
+      current = "";
+    }
+  }
+  if (current) pieces.push(current);
+  return pieces;
+}
+
 function extractText(obj) {
   if (!obj) return "";
   if (typeof obj === "string") return obj;
@@ -95,6 +117,10 @@ export default function StarkAssistant() {
   const brianVoiceRef = useRef(null);
   const isMountedRef = useRef(true);
   const autoListenRef = useRef(true);
+  const speechIdRef = useRef(0); // changes whenever old speech is cancelled
+  const utteranceRef = useRef(null); // keeps the browser from discarding it
+  const micRetryRef = useRef(0);
+  const restartTimerRef = useRef(null);
   const statusRef = useRef("idle");
 
   useEffect(() => {
@@ -105,7 +131,20 @@ export default function StarkAssistant() {
     statusRef.current = status;
   }, [status]);
 
+  const stopListening = useCallback(() => {
+    clearTimeout(silenceTimerRef.current);
+    clearTimeout(restartTimerRef.current);
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    if (!recognition) return;
+    recognition.onresult = recognition.onerror = recognition.onend = null;
+    try {
+      recognition.abort();
+    } catch {}
+  }, []);
+
   useEffect(() => {
+    isMountedRef.current = true;
     const loadVoices = () => {
       const voices = window.speechSynthesis?.getVoices() || [];
       const chosen = pickPermanentBrianVoice(voices);
@@ -117,11 +156,9 @@ export default function StarkAssistant() {
     }
     return () => {
       isMountedRef.current = false;
-      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      speechIdRef.current += 1;
       if (abortControllerRef.current) abortControllerRef.current.abort();
-      try {
-        recognitionRef.current?.stop();
-      } catch {}
+      stopListening();
       try {
         window.speechSynthesis?.cancel();
       } catch {}
@@ -129,72 +166,65 @@ export default function StarkAssistant() {
   }, []);
 
   const stopAll = useCallback(() => {
-    if (silenceTimerRef.current) {
-      clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = null;
-    }
+    speechIdRef.current += 1;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
-    try {
-      recognitionRef.current?.stop();
-    } catch {}
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {}
+    stopListening();
+    window.speechSynthesis?.cancel();
     finalBufferRef.current = "";
     setStatus("idle");
-  }, []);
+  }, [stopListening]);
 
-  const speakText = useCallback((text) => {
-    const clean = sanitizeForSpeech(text);
-    if (!clean || !window.speechSynthesis) {
-      if (autoListenRef.current && isMountedRef.current) {
-        startListeningRef.current();
-      } else {
+  const speakText = useCallback(
+    (text) => {
+      stopListening(); // the mic stays off while STARK talks
+      const id = ++speechIdRef.current;
+      const synth = window.speechSynthesis;
+
+      const finish = () => {
+        if (!isMountedRef.current || id !== speechIdRef.current) return;
         setStatus("idle");
-      }
-      return;
-    }
+        if (autoListenRef.current) {
+          // Wait for the speaker echo to die before opening the mic.
+          restartTimerRef.current = setTimeout(
+            () => startListeningRef.current(),
+            800
+          );
+        }
+      };
 
-    try {
-      window.speechSynthesis.cancel();
-    } catch {}
+      if (!synth) return finish();
+      synth.cancel();
+      const pieces = splitForSpeech(sanitizeForSpeech(text));
+      const voice =
+        pickPermanentBrianVoice(synth.getVoices()) || brianVoiceRef.current;
+      setStatus("speaking");
 
-    setStatus("speaking");
-    const utterance = new SpeechSynthesisUtterance(clean);
-
-    const voices = window.speechSynthesis.getVoices() || [];
-    const voice = brianVoiceRef.current || pickPermanentBrianVoice(voices);
-    if (voice) {
-      utterance.voice = voice;
-      utterance.lang = voice.lang || "en-US";
-    }
-    utterance.rate = 1.08;
-    utterance.pitch = 0.96;
-
-    const resumeAfterSpeech = () => {
-      if (!isMountedRef.current) return;
-      if (autoListenRef.current) {
-        setTimeout(() => {
-          if (isMountedRef.current) startListeningRef.current();
-        }, 250);
-      } else {
-        setStatus("idle");
-      }
-    };
-
-    utterance.onend = resumeAfterSpeech;
-    utterance.onerror = resumeAfterSpeech;
-
-    window.speechSynthesis.speak(utterance);
-  }, []);
+      const speakPiece = (index) => {
+        if (id !== speechIdRef.current) return;
+        if (index >= pieces.length) return finish();
+        const utterance = new SpeechSynthesisUtterance(pieces[index]);
+        if (voice) {
+          utterance.voice = voice;
+          utterance.lang = voice.lang || "en-US";
+        }
+        utterance.rate = 1.0;
+        utterance.onend = utterance.onerror = () => speakPiece(index + 1);
+        utteranceRef.current = utterance;
+        synth.speak(utterance);
+      };
+      speakPiece(0);
+    },
+    [stopListening]
+  );
 
   const sendToBackend = useCallback(
-    async (userText) => {
+    async (userText, attempt = 0) => {
       const cleanUserText = userText.trim();
       if (!cleanUserText) return;
+      stopListening();
 
       setStatus("thinking");
       setErrorMsg("");
@@ -291,7 +321,8 @@ export default function StarkAssistant() {
         }
 
         if (!fullReply.trim()) {
-          throw new Error("Server returned 200 with an empty body.");
+          if (attempt === 0) return sendToBackend(cleanUserText, 1);
+          throw new Error("I didn’t get an answer. Please ask again.");
         }
 
         historyRef.current = [
@@ -311,7 +342,7 @@ export default function StarkAssistant() {
         }
       }
     },
-    [speakText]
+    [speakText, stopListening]
   );
 
   const startListening = useCallback(() => {
@@ -323,12 +354,9 @@ export default function StarkAssistant() {
       return;
     }
 
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {}
-    try {
-      recognitionRef.current?.stop();
-    } catch {}
+    speechIdRef.current += 1;
+    window.speechSynthesis?.cancel();
+    stopListening();
 
     finalBufferRef.current = "";
     setErrorMsg("");
@@ -353,14 +381,13 @@ export default function StarkAssistant() {
 
       const combined = (finalBufferRef.current + interim).trim();
       setTranscript(combined);
+      micRetryRef.current = 0;
 
       if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
       if (combined) {
         silenceTimerRef.current = setTimeout(() => {
           const toSend = (finalBufferRef.current || combined).trim();
-          try {
-            recognition.stop();
-          } catch {}
+          stopListening();
           if (toSend) {
             sendToBackend(toSend);
           }
@@ -368,22 +395,27 @@ export default function StarkAssistant() {
       }
     };
 
+    recognition.onstart = () => setErrorMsg("");
+
     recognition.onerror = (event) => {
       if (event.error === "no-speech" || event.error === "aborted") return;
-      setErrorMsg(`Mic error: ${event.error}`);
+      // A network error is usually brief, so retry a few times quietly.
+      if (event.error === "network" && micRetryRef.current < 3) {
+        micRetryRef.current += 1;
+        return;
+      }
+      recognition.onend = null;
+      setErrorMsg(`Mic error: ${event.error}. Tap the orb to try again.`);
       setStatus("error");
     };
 
     recognition.onend = () => {
-      if (
-        isMountedRef.current &&
-        statusRef.current === "listening" &&
-        !silenceTimerRef.current
-      ) {
+      if (recognitionRef.current !== recognition) return;
+      restartTimerRef.current = setTimeout(() => {
         try {
           recognition.start();
         } catch {}
-      }
+      }, 500);
     };
 
     try {
@@ -391,7 +423,7 @@ export default function StarkAssistant() {
     } catch (e) {
       console.warn("Recognition start warning:", e);
     }
-  }, [sendToBackend]);
+  }, [sendToBackend, stopListening]);
 
   useEffect(() => {
     startListeningRef.current = startListening;
@@ -477,6 +509,7 @@ export default function StarkAssistant() {
             if (isSpeaking || isThinking) {
               stopAll();
             } else if (!isListening) {
+              micRetryRef.current = 0;
               startListening();
             }
           }}

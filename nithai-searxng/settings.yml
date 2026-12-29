@@ -1,0 +1,64 @@
+# NITH AI Search - SearXNG settings (replace the file in your nithai-searxng repo)
+# Set a random SEARXNG_SECRET environment variable on Render; it overrides secret_key below.
+
+use_default_settings:
+  engines:
+    keep_only:
+      - duckduckgo
+      - bing
+      - brave
+      - startpage
+      - google
+      - wikipedia
+      - wikidata
+      - bing news
+      - google news
+
+general:
+  debug: false
+  instance_name: "NITH AI Search"
+  contact_url: "https://www.nithai.online"
+
+server:
+  secret_key: "replace-this-through-SEARXNG_SECRET"
+  bind_address: "0.0.0.0"
+  port: 10000
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+search:
+  safe_search: 1
+  default_lang: "en"
+  autocomplete: ""
+  formats:
+    - html
+    - json          # REQUIRED: the backend calls /search?format=json
+
+# IMPORTANT: keep these BELOW the backend's WEB_SEARCH_TIMEOUT (8 s). The old values (20 / 25 s)
+# made SearXNG wait for slow engines long after the backend had already given up.
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 6.0
+  pool_connections: 50
+  enable_http2: true
+
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: google
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: wikidata
+    disabled: false
+  - name: bing news
+    disabled: false
+  - name: google news
+    disabled: false
